@@ -38,13 +38,28 @@ cells = [
     ("code", "# 4. GPU check\n!nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv\n"
              f"!python -c \"import {PKG_CHECK}; import torch; print('torch', torch.__version__, 'cuda', "
              "torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '-')\""),
-    ("code", "# 5. results directory on Drive\n"
+    ("code", "# 5. data and results directories on Drive\n"
+             "import os\n"
+             f"os.environ['VPF_DATA_DIR'] = '/content/drive/MyDrive/{SHORT}/data'\n"
              f"os.environ['RESULTS_DIR'] = '/content/drive/MyDrive/{SHORT}/results'\n"
              "os.environ['HF_HUB_DISABLE_SYMLINKS_WARNING'] = '1'\n"
+             "os.makedirs(os.environ['VPF_DATA_DIR'], exist_ok=True)\n"
              "os.makedirs(os.environ['RESULTS_DIR'], exist_ok=True)\n"
-             "print(os.environ['RESULTS_DIR'])"),
-    ("md", "## Stage 0 - Smoke test (seconds; no model weights)"),
-    ("code", "# 0a unit tests\n!python -m pytest -q"),
+             "print('VPF_DATA_DIR:', os.environ['VPF_DATA_DIR'])\n"
+             "print('RESULTS_DIR:', os.environ['RESULTS_DIR'])"),
+    ("md", "## Stage 0 - Data Prep, Unit Tests & Baseline Smoke Test (CPU ok)"),
+    ("code", "# 0a unit tests (seconds; no data or model weights)\n!python -m pytest -q"),
+    ("code", "# 0b dataset acquisition & preprocessing to Drive\n"
+             "!python scripts/prepare_datasets.py --dataset all --data-dir \"$VPF_DATA_DIR\"\n"
+             "!ls -lh \"$VPF_DATA_DIR\"/*/meta/manifest.json \"$VPF_DATA_DIR\"/*/splits/"),
+    ("code", "# 0c quick smoke test (exp0_baselines --quick)\n"
+             "!python scripts/exp0_baselines.py --quick --resume --run-name colab_quick\n"
+             "!python scripts/exp0_baselines.py --quick --summary-only --run-name colab_quick"),
+    ("code", "# 0d full S0 baseline evaluation (exp0_baselines)\n"
+             "!python scripts/exp0_baselines.py --resume --run-name main\n"
+             "!python scripts/exp0_baselines.py --summary-only --run-name main\n"
+             "!grep -E 'ERROR|FAILED|Traceback' \"$RESULTS_DIR/exp0_baselines/main/log.txt\" | tail -10 || true\n"
+             "!wc -l \"$RESULTS_DIR/exp0_baselines/main/metrics.jsonl\" && ls -l \"$RESULTS_DIR/exp0_baselines/main/done.marker\""),
     # Add one '## Stage N - ...' heading per experiment, then code cells starting '# N<letter> ...', always with
     # --resume; run a --quick cell before the full run, e.g.
     # ("md", "## Stage 1 - Exp1 ..."),

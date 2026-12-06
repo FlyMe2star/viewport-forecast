@@ -16,11 +16,12 @@ docs/           Protocols and data notes
 
 ## Conventions
 
+- Datasets live under `$VPF_DATA_DIR/<dataset>/` (default `./data`, git-ignored) and are prepared by `scripts/prepare_datasets.py`; they are never committed.
 - Results go to `$RESULTS_DIR/<exp>/<run>/` (default `./results`): `config.json` (config, git commit, environment),
   `metrics.jsonl` (one line per finished sub-task), `cells/*.npz`, `log.txt`, `done.marker`.
 - Every experiment script supports `--quick`, `--resume`, `--run-name` and `--summary-only`.
+- Stage S0 protocol details and dataset provenance are documented in [docs/protocol_s0.md](docs/protocol_s0.md) and [docs/data_licenses.md](docs/data_licenses.md).
 - Figures and tables are generated only from result files by `scripts/make_figures.py` and `scripts/make_tables.py`.
-- Datasets are downloaded by scripts into `data/` (git-ignored) or read from Drive; they are never committed.
 
 ## Run on Colab
 
@@ -32,4 +33,6 @@ run cells 1-5, then the stage cells in order.
 ```bash
 pip install -r requirements.txt && pip install -e . --no-deps
 python -m pytest -q
+python scripts/prepare_datasets.py --dataset all
+python scripts/exp0_baselines.py --quick --run-name local_quick
 ```
