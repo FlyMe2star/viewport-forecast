@@ -28,6 +28,7 @@ docs/           Protocols and data notes
 
 Open [colab/run_all.ipynb](https://colab.research.google.com/github/FlyMe2star/viewport-forecast/blob/main/colab/run_all.ipynb),
 run cells 1-5, then the stage cells in order.
+Drive I/O uses `rclone` only: upload `rclone.conf` to `/content/rclone.conf` (never committed to git) before running Cell 1.
 
 ## Local checks
 
