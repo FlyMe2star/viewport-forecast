@@ -7,3 +7,5 @@ pandas==3.1.1
 pyarrow==26.0.1
 matplotlib==3.11.2
 pytest==9.2.0
+chronos-forecasting==3.0.0
+# Optional model package (probed via guarded Colab check; not hard-required if deps conflict): timesfm

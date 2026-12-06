@@ -12,17 +12,44 @@ from pathlib import Path
 REPO = "https://github.com/FlyMe2star/viewport-forecast.git"
 COLAB = REPO.replace("https://github.com/", "https://colab.research.google.com/github/").removesuffix(".git") + \
     "/blob/main/colab/run_all.ipynb"
-SHORT = "vpf"  # Drive folder: results at MyDrive/vpf/results
-PKG_CHECK = "vpf"  # extend with model packages once they are used, e.g. "vpf, chronos"
+SHORT = "vpf"  # Drive folder: results at gdrive:vpf/results (or MyDrive/vpf/results)
+PKG_CHECK = "vpf, chronos"
 FILTER = "grep -v -E 'Loading weights|UserWarning|FutureWarning|warnings.warn|it/s]'"  # hide progress-bar noise
+
+
+def _rclone_copy_snippet(src_expr: str, dst_expr: str) -> str:
+    return (
+        "import os, subprocess\n"
+        "if os.environ.get('VPF_SYNC_MODE') == 'rclone':\n"
+        f"    subprocess.check_call(['rclone', 'copy', {src_expr}, {dst_expr}, '--fast-list'])"
+    )
+
 
 cells = [
     ("md", "# viewport-forecast - run experiments on Colab\n"
-           "Runtime -> Change runtime type -> **A100 GPU**. Run cells 1-5 once per session; every experiment cell "
-           "uses `--resume`, so after a real runtime reset just re-run 1-5 and the experiment cell. If only the "
-           "browser disconnected (output keeps streaming after reconnect), do NOT re-run anything.\n\n"
-           "Scripts run as subprocesses (`!python ...`), so pinned packages take effect without restarting the runtime."),
-    ("code", "# 1. mount Drive (results live here)\nfrom google.colab import drive\ndrive.mount('/content/drive')"),
+           "Runtime -> Change runtime type -> **A100 GPU** (L4/T4 fallback supported). Run cells 1-5 once per session; "
+           "every experiment cell uses `--resume`, so after a real runtime reset just re-run 1-5 and the experiment cell. "
+           "If only the browser disconnected, do NOT re-run anything.\n\n"
+           "Note: When `drive.mount` fails with Colab drivemount HTTP 400, upload `rclone.conf` to `/content/rclone.conf` "
+           "(never commit it to git); Cell 1 automatically configures `rclone` (`gdrive:vpf/...` <-> local SSD `/content/vpf_*`)."),
+    ("code", "# 1. setup Drive storage via rclone (preferred; works around drivemount HTTP 400) or drive.mount\n"
+             "import os, shutil, subprocess\n"
+             "if os.path.exists('/content/rclone.conf'):\n"
+             "    if shutil.which('rclone') is None:\n"
+             "        subprocess.check_call(['bash', '-lc', 'curl -fsSL https://rclone.org/install.sh | bash'])\n"
+             "    os.makedirs('/root/.config/rclone', exist_ok=True)\n"
+             "    shutil.copy('/content/rclone.conf', '/root/.config/rclone/rclone.conf')\n"
+             "    os.chmod('/root/.config/rclone/rclone.conf', 0o600)\n"
+             f"    print('Configured rclone for gdrive:{SHORT}')\n"
+             "else:\n"
+             "    try:\n"
+             "        from google.colab import drive\n"
+             "        drive.mount('/content/drive')\n"
+             "    except Exception as err:\n"
+             "        raise RuntimeError(\n"
+             "            'drive.mount failed (known Colab drivemount HTTP 400 issue). '\n"
+             "            'Upload rclone.conf to /content/rclone.conf and re-run Cell 1.'\n"
+             "        ) from err"),
     ("code", "# 2. get / update the code from GitHub (re-run this cell to pull new commits)\n"
              f"REPO = '{REPO}'\nBRANCH = 'main'\n"
              "import os\n"
@@ -33,25 +60,37 @@ cells = [
              "%cd /content/repo\n"
              "!git log --oneline -3"),
     ("code", "# 3. install pinned dependencies (requirements.txt has no torch: keep Colab's CUDA build)\n"
-             "!pip install -q -r requirements.txt && pip install -q -e . --no-deps\n"
-             "# uninstall Colab-preinstalled packages that conflict, e.g. (reference project): !pip uninstall -y -q torchao"),
+             "!pip install -q -r requirements.txt && pip install -q -e . --no-deps"),
     ("code", "# 4. GPU check\n!nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv\n"
-             f"!python -c \"import {PKG_CHECK}; import torch; print('torch', torch.__version__, 'cuda', "
+             f"!python -c \"import {PKG_CHECK}; import torch; print('chronos', chronos.__version__, 'torch', torch.__version__, 'cuda', "
              "torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '-')\""),
-    ("code", "# 5. data and results directories on Drive\n"
-             "import os\n"
-             f"os.environ['VPF_DATA_DIR'] = '/content/drive/MyDrive/{SHORT}/data'\n"
-             f"os.environ['RESULTS_DIR'] = '/content/drive/MyDrive/{SHORT}/results'\n"
+    ("code", "# 5. data, results, and local HF cache directories\n"
+             "import os, subprocess\n"
+             "if os.path.exists('/root/.config/rclone/rclone.conf'):\n"
+             "    os.environ['VPF_DATA_DIR'] = '/content/vpf_data'\n"
+             "    os.environ['RESULTS_DIR'] = '/content/vpf_results'\n"
+             "    os.environ['VPF_SYNC_MODE'] = 'rclone'\n"
+             "else:\n"
+             f"    os.environ['VPF_DATA_DIR'] = '/content/drive/MyDrive/{SHORT}/data'\n"
+             f"    os.environ['RESULTS_DIR'] = '/content/drive/MyDrive/{SHORT}/results'\n"
+             "    os.environ['VPF_SYNC_MODE'] = 'drive_mount'\n"
              "os.environ['HF_HUB_DISABLE_SYMLINKS_WARNING'] = '1'\n"
+             "os.environ['HF_HOME'] = '/content/hf_cache'\n"
              "os.makedirs(os.environ['VPF_DATA_DIR'], exist_ok=True)\n"
              "os.makedirs(os.environ['RESULTS_DIR'], exist_ok=True)\n"
+             "os.makedirs(os.environ['HF_HOME'], exist_ok=True)\n"
+             "if os.environ['VPF_SYNC_MODE'] == 'rclone':\n"
+             f"    subprocess.check_call(['rclone', 'sync', 'gdrive:{SHORT}/data', os.environ['VPF_DATA_DIR'], '--fast-list'])\n"
+             f"    subprocess.run(['rclone', 'copy', 'gdrive:{SHORT}/results/exp0_baselines', os.environ['RESULTS_DIR'] + '/exp0_baselines', '--fast-list'], check=False)\n"
              "print('VPF_DATA_DIR:', os.environ['VPF_DATA_DIR'])\n"
-             "print('RESULTS_DIR:', os.environ['RESULTS_DIR'])"),
+             "print('RESULTS_DIR:', os.environ['RESULTS_DIR'])\n"
+             "print('VPF_SYNC_MODE:', os.environ['VPF_SYNC_MODE'])"),
     ("md", "## Stage 0 - Data Prep, Unit Tests & Baseline Smoke Test (CPU ok)"),
     ("code", "# 0a unit tests (seconds; no data or model weights)\n!python -m pytest -q"),
-    ("code", "# 0b dataset acquisition & preprocessing to Drive\n"
+    ("code", "# 0b dataset acquisition & preprocessing\n"
              "!python scripts/prepare_datasets.py --dataset all --data-dir \"$VPF_DATA_DIR\"\n"
-             "!ls -lh \"$VPF_DATA_DIR\"/*/meta/manifest.json \"$VPF_DATA_DIR\"/*/splits/"),
+             "!ls -lh \"$VPF_DATA_DIR\"/*/meta/manifest.json \"$VPF_DATA_DIR\"/*/splits/\n"
+             + _rclone_copy_snippet("os.environ['VPF_DATA_DIR']", f"'gdrive:{SHORT}/data'")),
     ("code", "# 0c quick smoke test (exp0_baselines --quick)\n"
              "!python scripts/exp0_baselines.py --quick --resume --run-name colab_quick\n"
              "!python scripts/exp0_baselines.py --quick --summary-only --run-name colab_quick"),
@@ -59,14 +98,74 @@ cells = [
              "!python scripts/exp0_baselines.py --resume --run-name main\n"
              "!python scripts/exp0_baselines.py --summary-only --run-name main\n"
              "!grep -E 'ERROR|FAILED|Traceback' \"$RESULTS_DIR/exp0_baselines/main/log.txt\" | tail -10 || true\n"
-             "!wc -l \"$RESULTS_DIR/exp0_baselines/main/metrics.jsonl\" && ls -l \"$RESULTS_DIR/exp0_baselines/main/done.marker\""),
-    # Add one '## Stage N - ...' heading per experiment, then code cells starting '# N<letter> ...', always with
-    # --resume; run a --quick cell before the full run, e.g.
-    # ("md", "## Stage 1 - Exp1 ..."),
-    # ("code", f"# 1a quick\n!python scripts/exp1_xxx.py --quick --resume --run-name colab_quick 2>&1 | {FILTER}"),
-    # ("code", f"# 1b full\n!python scripts/exp1_xxx.py --resume --run-name main 2>&1 | {FILTER}\n"
-    #          "!grep -E 'FAILED|crashed|Traceback' $RESULTS_DIR/exp1/main/log.txt | tail -5"),
+             "!wc -l \"$RESULTS_DIR/exp0_baselines/main/metrics.jsonl\" && ls -l \"$RESULTS_DIR/exp0_baselines/main/done.marker\"\n"
+             + _rclone_copy_snippet("os.environ['RESULTS_DIR'] + '/exp0_baselines'", f"'gdrive:{SHORT}/results/exp0_baselines'")),
+    ("md", "## Stage 1 - RQ1 Zero-Shot TSFMs & RQ2 Content Counterfactuals (GPU)"),
+    ("code", "# 1a dependencies, GPU/package probe, unit tests & data sync\n"
+             "!nvidia-smi --query-gpu=name,memory.total --format=csv\n"
+             "!python -c \"import torch, chronos; print('torch', torch.__version__, 'chronos', chronos.__version__, 'cuda', torch.cuda.is_available())\"\n"
+             "# Guarded optional TimesFM dry-run compatibility check (never overwrites chronos/numpy/torch)\n"
+             "!pip install --dry-run timesfm 2>&1 | tail -n 15 || true\n"
+             "!python -m pytest -q\n"
+             "import os, subprocess\n"
+             "if os.environ.get('VPF_SYNC_MODE') == 'rclone':\n"
+             f"    subprocess.check_call(['rclone', 'sync', 'gdrive:{SHORT}/data', os.environ['VPF_DATA_DIR'], '--fast-list'])\n"
+             f"    subprocess.run(['rclone', 'copy', 'gdrive:{SHORT}/results/exp0_baselines/main', os.environ['RESULTS_DIR'] + '/exp0_baselines/main', '--fast-list'], check=False)"),
+    ("code", "# 1b leak-free GT_Sal prep + timeboxed CB_Sal probe\n"
+             "!python scripts/prepare_saliency.py --dataset all --signal gt_sal --data-dir \"$VPF_DATA_DIR\"\n"
+             "!python scripts/prepare_saliency.py --dataset all --signal cb_sal --probe-cb-sal --data-dir \"$VPF_DATA_DIR\" || true\n"
+             "!cat \"$VPF_DATA_DIR\"/*/meta/saliency_manifest.json\n"
+             "import os, subprocess\n"
+             "if os.environ.get('VPF_SYNC_MODE') == 'rclone':\n"
+             "    for ds in ['david_mmsys18', 'fan_nossdav17']:\n"
+             f"        subprocess.check_call(['rclone', 'copy', os.environ['VPF_DATA_DIR'] + f'/{{ds}}/saliency', f'gdrive:{SHORT}/data/{{ds}}/saliency', '--fast-list'])\n"
+             f"        subprocess.check_call(['rclone', 'copy', os.environ['VPF_DATA_DIR'] + f'/{{ds}}/meta', f'gdrive:{SHORT}/data/{{ds}}/meta', '--fast-list'])"),
+    ("code", "# 1c RQ1 GPU smoke test (--quick)\n"
+             f"!python scripts/exp1_zeroshot.py --quick --resume --run-name colab_quick --models chronos2,chronos3_base 2>&1 | {FILTER}\n"
+             "!python scripts/exp1_zeroshot.py --quick --summary-only --compare-s0 --run-name colab_quick\n"
+             "!ls -l \"$RESULTS_DIR/exp1_zeroshot/colab_quick/done.marker\"\n"
+             + _rclone_copy_snippet("os.environ['RESULTS_DIR'] + '/exp1_zeroshot/colab_quick'", f"'gdrive:{SHORT}/results/exp1_zeroshot/colab_quick'")),
+    ("code", "# 1d RQ1 validation selection grid (val ONLY)\n"
+             "import os, subprocess\n"
+             "RQ1_VAL_MODELS = ['chronos2', 'chronos3_base']  # optionally append 'chronos3_small' or 'timesfm25'\n"
+             "for mod in RQ1_VAL_MODELS:\n"
+             f"    !python scripts/exp1_zeroshot.py --splits val --coords xyz_renorm,yaw_pitch_unwrap --m-grid 5,15,30 --models {{mod}} --save-preds --resume --run-name val_grid 2>&1 | {FILTER}\n"
+             "    if os.environ.get('VPF_SYNC_MODE') == 'rclone':\n"
+             f"        subprocess.check_call(['rclone', 'copy', os.environ['RESULTS_DIR'] + '/exp1_zeroshot/val_grid', 'gdrive:{SHORT}/results/exp1_zeroshot/val_grid', '--fast-list'])\n"
+             "!python scripts/exp1_zeroshot.py --summary-only --compare-s0 --run-name val_grid"),
+    ("code", "# 1e RQ2 smoke test & validation dev (val ONLY)\n"
+             f"!python scripts/exp1_content_cf.py --quick --resume --run-name colab_quick --models chronos2,chronos3_base,sal_only_peak1 --sal-sources gt_sal --cov-reprs peak1 2>&1 | {FILTER}\n"
+             "COORD_STAR = 'xyz_renorm'  # update from Cell 1d val selection if yaw_pitch_unwrap won\n"
+             "M_STAR = 30                # update from Cell 1d val selection\n"
+             "SAL_SOURCES = 'gt_sal'     # add ',cb_sal' if Cell 1b activated CB_Sal\n"
+             f"!python scripts/exp1_content_cf.py --splits val --models chronos2,chronos3_base,sal_only_peak1 --coord {{COORD_STAR}} --m-history {{M_STAR}} --sal-sources {{SAL_SOURCES}} --cov-reprs peak1,res_peak1 --save-preds --resume --run-name val_dev 2>&1 | {FILTER}\n"
+             "!python scripts/exp1_content_cf.py --summary-only --run-name val_dev\n"
+             + _rclone_copy_snippet("os.environ['RESULTS_DIR'] + '/exp1_content_cf'", f"'gdrive:{SHORT}/results/exp1_content_cf'")),
+    ("md", "### Mandatory Val-Freeze Gate\n"
+           "Stop after Cell `1e` and record the locked `(coord*, M*, cov_repr*)` choices and full `val_grid` / `val_dev` "
+           "tables in the experiment log before running `1f` and `1g` on `test`."),
+    ("code", "# 1f RQ1 frozen single test evaluation (test ONCE)\n"
+             "FROZEN_MODELS = 'chronos2,chronos3_base'\n"
+             "COORD_STAR = 'xyz_renorm'\n"
+             "M_GRID_FROZEN = '30,5'  # primary M* plus TRACK-parity M=5\n"
+             f"!python scripts/exp1_zeroshot.py --splits test --models {{FROZEN_MODELS}} --coords {{COORD_STAR}} --m-grid {{M_GRID_FROZEN}} --save-preds --latency-probe --resume --run-name test_frozen 2>&1 | {FILTER}\n"
+             "!python scripts/exp1_zeroshot.py --summary-only --compare-s0 --run-name test_frozen\n"
+             "!grep -E 'ERROR|FAILED|Traceback' \"$RESULTS_DIR/exp1_zeroshot/test_frozen/log.txt\" | tail -10 || true\n"
+             "!wc -l \"$RESULTS_DIR/exp1_zeroshot/test_frozen/metrics.jsonl\" && ls -l \"$RESULTS_DIR/exp1_zeroshot/test_frozen/done.marker\"\n"
+             + _rclone_copy_snippet("os.environ['RESULTS_DIR'] + '/exp1_zeroshot/test_frozen'", f"'gdrive:{SHORT}/results/exp1_zeroshot/test_frozen'")),
+    ("code", "# 1g RQ2 frozen single test evaluation (test ONCE)\n"
+             "FROZEN_MODELS = 'chronos2,chronos3_base,sal_only_peak1'\n"
+             "COORD_STAR = 'xyz_renorm'\n"
+             "M_STAR = 30\n"
+             "COV_REPR_STAR = 'peak1'  # update from Cell 1e val_dev selection\n"
+             "SAL_SOURCES_FROZEN = 'gt_sal'\n"
+             f"!python scripts/exp1_content_cf.py --splits test --models {{FROZEN_MODELS}} --coord {{COORD_STAR}} --m-history {{M_STAR}} --sal-sources {{SAL_SOURCES_FROZEN}} --cov-reprs {{COV_REPR_STAR}} --conditions no_content,factual,cf_other_video,cf_time_shuffle --save-preds --resume --run-name test_frozen 2>&1 | {FILTER}\n"
+             "!python scripts/exp1_content_cf.py --summary-only --run-name test_frozen\n"
+             "!grep -E 'ERROR|FAILED|Traceback' \"$RESULTS_DIR/exp1_content_cf/test_frozen/log.txt\" | tail -10 || true\n"
+             "!wc -l \"$RESULTS_DIR/exp1_content_cf/test_frozen/metrics.jsonl\" && ls -l \"$RESULTS_DIR/exp1_content_cf/test_frozen/done.marker\"\n"
+             + _rclone_copy_snippet("os.environ['RESULTS_DIR'] + '/exp1_content_cf/test_frozen'", f"'gdrive:{SHORT}/results/exp1_content_cf/test_frozen'")),
 ]
+
 
 def cell_ids(cells: list[tuple[str, str]]) -> list[str]:
     """'stage<N>' for a '## Stage N' heading, 'stage<N><x>' for a code cell starting '# <N><x> ...',

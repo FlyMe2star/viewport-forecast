@@ -20,7 +20,8 @@ docs/           Protocols and data notes
 - Results go to `$RESULTS_DIR/<exp>/<run>/` (default `./results`): `config.json` (config, git commit, environment),
   `metrics.jsonl` (one line per finished sub-task), `cells/*.npz`, `log.txt`, `done.marker`.
 - Every experiment script supports `--quick`, `--resume`, `--run-name` and `--summary-only`.
-- Stage S0 protocol details and dataset provenance are documented in [docs/protocol_s0.md](docs/protocol_s0.md) and [docs/data_licenses.md](docs/data_licenses.md).
+- Stage S0/S1 protocol details and asset provenance are documented in [docs/protocol_s0.md](docs/protocol_s0.md), [docs/protocol_s1.md](docs/protocol_s1.md), and [docs/data_licenses.md](docs/data_licenses.md).
+- Saliency maps (`GT_Sal`) are built and cached under `$VPF_DATA_DIR/<dataset>/saliency/` via `scripts/prepare_saliency.py`.
 - Figures and tables are generated only from result files by `scripts/make_figures.py` and `scripts/make_tables.py`.
 
 ## Run on Colab
@@ -34,5 +35,8 @@ run cells 1-5, then the stage cells in order.
 pip install -r requirements.txt && pip install -e . --no-deps
 python -m pytest -q
 python scripts/prepare_datasets.py --dataset all
+python scripts/prepare_saliency.py --dataset all --signal gt_sal --quick
 python scripts/exp0_baselines.py --quick --run-name local_quick
+python scripts/exp1_zeroshot.py --quick --models mock_static --run-name local_quick
+python scripts/exp1_content_cf.py --quick --models mock_cov,sal_only_peak1 --run-name local_quick
 ```

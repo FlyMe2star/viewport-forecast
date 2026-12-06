@@ -555,3 +555,29 @@ def load_split_windows(
             [],
         )
     return np.concatenate(hist_chunks, axis=0), np.concatenate(fut_chunks, axis=0), video_ids, user_ids
+
+
+def split_origin_indices(entries: Sequence[SplitEntry]) -> np.ndarray:
+    """Return exact 0-based origin index `i` aligned with `load_split_windows(entries)`."""
+    chunks = [np.arange(e.origin_start, e.origin_end_exclusive, dtype=np.int64) for e in entries if e.n_origins > 0]
+    if not chunks:
+        return np.empty((0,), dtype=np.int64)
+    return np.concatenate(chunks, axis=0)
+
+
+def load_split_windows_with_indices(
+    dataset: str,
+    entries: Sequence[SplitEntry],
+    m_history: int = DEFAULT_PROTOCOL.M_HISTORY_DEFAULT,
+    horizon: int = DEFAULT_PROTOCOL.HORIZON_STEPS,
+    root: Path | None = None,
+    cfg: ProtocolConfig = DEFAULT_PROTOCOL,
+) -> tuple[np.ndarray, np.ndarray, list[str], list[str], np.ndarray]:
+    """Load split windows plus exact 0-based `origin_indices` per forecast origin."""
+    hist, future, video_ids, user_ids = load_split_windows(
+        dataset, entries, m_history=m_history, horizon=horizon, root=root, cfg=cfg
+    )
+    origin_indices = split_origin_indices(entries)
+    if len(origin_indices) != hist.shape[0]:
+        raise RuntimeError(f"Origin index count {len(origin_indices)} != windows {hist.shape[0]}")
+    return hist, future, video_ids, user_ids, origin_indices

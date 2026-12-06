@@ -31,7 +31,7 @@ from typing import Any, Iterable
 import numpy as np
 
 log = logging.getLogger("vpf")
-EXTRA_VERSIONS: tuple[str, ...] = ("numpy", "pandas")  # add model packages (e.g. "chronos", "timesfm") when used
+EXTRA_VERSIONS: tuple[str, ...] = ("numpy", "pandas", "chronos", "timesfm")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
