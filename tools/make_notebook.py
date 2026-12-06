@@ -306,6 +306,24 @@ cells = [
              "lines = [l for l in (test_dir / 'metrics.jsonl').read_text(encoding='utf-8').splitlines() if l.strip()]\n"
              "print('exp2_fusion/test_frozen metrics rows:', len(lines))\n"
              f"subprocess.check_call(['rclone', 'copy', str(test_dir), 'gdrive:{SHORT}/results/exp2_fusion/test_frozen', '--fast-list'])"),
+    ("md", "## Stage 3 - Draft Figures & Tables from Result Files (CPU ok)"),
+    ("code", "# 3a sync results via rclone and generate draft figures & tables\n"
+             "import os, subprocess, sys\n"
+             "from pathlib import Path\n"
+             "if os.environ.get('VPF_SYNC_MODE') != 'rclone':\n"
+             "    raise RuntimeError('VPF_SYNC_MODE must be rclone; run Cell 1 first.')\n"
+             "res_dir = Path(os.environ['RESULTS_DIR'])\n"
+             "res_dir.mkdir(parents=True, exist_ok=True)\n"
+             f"sync_res = subprocess.run(['rclone', 'sync', 'gdrive:{SHORT}/results', str(res_dir), '--fast-list'])\n"
+             "if sync_res.returncode == 3:\n"
+             f"    print('Remote gdrive:{SHORT}/results not found yet; proceeding with local RESULTS_DIR.')\n"
+             "elif sync_res.returncode != 0:\n"
+             "    raise subprocess.CalledProcessError(sync_res.returncode, sync_res.args)\n"
+             "fig_dir = res_dir / 'reports' / 'figures'\n"
+             "tbl_dir = res_dir / 'reports' / 'tables'\n"
+             "subprocess.check_call([sys.executable, 'scripts/make_figures.py', '--results-dir', str(res_dir), '--outdir', str(fig_dir)])\n"
+             "subprocess.check_call([sys.executable, 'scripts/make_tables.py', '--results-dir', str(res_dir), '--outdir', str(tbl_dir)])\n"
+             f"subprocess.check_call(['rclone', 'copy', str(res_dir / 'reports'), 'gdrive:{SHORT}/results/reports', '--fast-list'])"),
 ]
 
 
