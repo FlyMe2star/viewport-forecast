@@ -106,8 +106,15 @@ def test_no_drive_mount_or_fallback_in_public_repo():
 
 def test_notebook_matches_generator_and_setup_cells_parse():
     cells = _load_notebook_cells()
-    for cid in ("setup-2", "setup-6"):
+    for cid in ("setup-2", "setup-6", "stage2a", "stage2b", "stage2c", "stage2d"):
+        assert cid in cells, f"Missing expected notebook cell {cid!r}"
         ast.parse(cells[cid]["source"])
+    assert "stage2" in cells
+    assert "s1_val_selection.json" in cells["stage2-4"]["source"]
+    for placeholder in ("COORD_STAR", "M_STAR", "COV_REPR_STAR"):
+        assert placeholder in cells["stage2-4"]["source"]
+        assert placeholder in cells["stage2c"]["source"]
+        assert placeholder in cells["stage2d"]["source"]
 
 
 def test_cell1_raises_without_rclone_conf(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
