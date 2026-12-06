@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vpf"
+version = "0.1.0"
+requires-python = ">=3.10"
+description = "Viewport prediction for 360-degree video with forecasting models and known-future video content"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+vpf = ["*.mplstyle"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["model: loads pretrained model weights; run on Colab with `pytest -m model`"]
+addopts = "-m 'not model'"

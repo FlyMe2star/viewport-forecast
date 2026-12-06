@@ -1,0 +1,94 @@
+# paper.mplstyle -- shared matplotlib style for paper figures.
+# Usage:  import matplotlib.pyplot as plt; plt.style.use("path/to/paper.mplstyle")
+# Sizes are in points at 100% print scale: save figures at their final width
+# (see plot_utils.figsize) and include them in LaTeX without rescaling.
+# Hard rule: no text below 6 pt (plot_utils.savefig checks this).
+# Derived from the exemplar papers summarized in figure_guide.md.
+
+# ---- figure ------------------------------------------------------------
+figure.figsize          : 4.8, 2.88        # LNCS text width, aspect 0.6
+figure.dpi              : 150              # screen preview only; PDF is vector
+figure.facecolor        : white
+figure.constrained_layout.use   : True
+figure.constrained_layout.h_pad : 0.02
+figure.constrained_layout.w_pad : 0.02
+
+# ---- fonts (sans for figures, as in the THUML / Chronos / Sundial figures) ----
+font.family             : sans-serif
+font.sans-serif         : Arial, Helvetica, Liberation Sans, DejaVu Sans
+font.size               : 7.5
+axes.titlesize          : 8
+axes.titleweight        : bold
+axes.labelsize          : 8
+xtick.labelsize         : 7
+ytick.labelsize         : 7
+legend.fontsize         : 7
+legend.title_fontsize   : 7
+figure.titlesize        : 8.5
+mathtext.fontset        : dejavusans
+mathtext.default        : regular
+
+# ---- axes: recessive frame, solid hairline grid -------------------------
+axes.linewidth          : 0.6
+axes.edgecolor          : 333333
+axes.labelcolor         : 222222
+axes.titlepad           : 3
+axes.labelpad           : 2
+axes.spines.top         : False
+axes.spines.right       : False
+axes.grid               : True
+axes.grid.axis          : y
+axes.axisbelow          : True
+grid.color              : E3E3E3
+grid.linestyle          : -
+grid.linewidth          : 0.5
+axes.xmargin            : 0.02
+axes.ymargin            : 0.05
+
+# Categorical order (validated: all pairs pass CVD dE>=8 and normal dE>=15).
+# Slot 1 (red) is reserved for "ours" / the fixed model in every figure.
+axes.prop_cycle         : cycler('color', ['C8362E', '1F63B5', 'E59A1E', '2BA383', 'B576CC'])
+
+xtick.color             : 333333
+ytick.color             : 333333
+xtick.major.width       : 0.6
+ytick.major.width       : 0.6
+xtick.major.size        : 2.5
+ytick.major.size        : 2.5
+xtick.minor.size        : 1.5
+ytick.minor.size        : 1.5
+xtick.major.pad         : 2
+ytick.major.pad         : 2
+xtick.direction         : out
+ytick.direction         : out
+
+# ---- marks ---------------------------------------------------------------
+lines.linewidth         : 1.2
+lines.markersize        : 3.5
+lines.markeredgewidth   : 0.6
+lines.solid_capstyle    : round
+patch.linewidth         : 0.0
+errorbar.capsize        : 1.5
+scatter.marker          : o
+hist.bins               : auto
+image.cmap              : Blues
+image.interpolation     : nearest
+
+# ---- legend ---------------------------------------------------------------
+legend.frameon          : False
+legend.borderpad        : 0.2
+legend.borderaxespad    : 0.3
+legend.handlelength     : 1.6
+legend.handletextpad    : 0.4
+legend.columnspacing    : 1.0
+legend.labelspacing     : 0.25
+
+# ---- output: vector PDF with embedded TrueType fonts -----------------------
+savefig.format          : pdf
+savefig.dpi             : 300
+savefig.bbox            : standard
+savefig.pad_inches      : 0.01
+savefig.transparent     : False
+pdf.fonttype            : 42
+ps.fonttype             : 42
+svg.fonttype            : none
