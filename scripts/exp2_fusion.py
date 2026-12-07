@@ -581,6 +581,7 @@ def _run_fusion_variant(
             peak1_xyz=peak1_xyz,
             single_peak_mode=(variant == "ablate_no_conc"),
             time_shuffle_kwargs=time_shuffle_kwargs if variant == "ablate_cf_time_shuffle" else None,
+            wrap=(variant == "ablate_cf_other_video"),
             q=q_arr,
         )
 
@@ -1471,10 +1472,22 @@ def main(argv: list[str] | None = None) -> int:
                                 for v, u in zip(vid_ids, usr_ids)
                             ]
                             eff_peak1 = normalize_xyz(
-                                gather_origin_slices(sb["peak1_seq_by_pair"], eff_pair_keys, orig_idx, horizon=cfg.HORIZON_STEPS)
+                                gather_origin_slices(
+                                    sb["peak1_seq_by_pair"],
+                                    eff_pair_keys,
+                                    orig_idx,
+                                    horizon=cfg.HORIZON_STEPS,
+                                    wrap=True,
+                                )
                             )
                             eff_conc = np.clip(
-                                gather_origin_slices(sb["conc_seq_by_pair"], eff_pair_keys, orig_idx, horizon=cfg.HORIZON_STEPS),
+                                gather_origin_slices(
+                                    sb["conc_seq_by_pair"],
+                                    eff_pair_keys,
+                                    orig_idx,
+                                    horizon=cfg.HORIZON_STEPS,
+                                    wrap=True,
+                                ),
                                 0.0,
                                 1.0,
                             )
@@ -1564,10 +1577,22 @@ def main(argv: list[str] | None = None) -> int:
                             for v, u in zip(vid_ids, usr_ids)
                         ]
                         eff_pk1 = normalize_xyz(
-                            gather_origin_slices(sb["peak1_seq_by_pair"], eff_pair_keys, orig_idx, horizon=cfg.HORIZON_STEPS)
+                            gather_origin_slices(
+                                sb["peak1_seq_by_pair"],
+                                eff_pair_keys,
+                                orig_idx,
+                                horizon=cfg.HORIZON_STEPS,
+                                wrap=True,
+                            )
                         )
                         eff_conc = np.clip(
-                            gather_origin_slices(sb["conc_seq_by_pair"], eff_pair_keys, orig_idx, horizon=cfg.HORIZON_STEPS),
+                            gather_origin_slices(
+                                sb["conc_seq_by_pair"],
+                                eff_pair_keys,
+                                orig_idx,
+                                horizon=cfg.HORIZON_STEPS,
+                                wrap=True,
+                            ),
                             0.0,
                             1.0,
                         )
@@ -1847,10 +1872,22 @@ def main(argv: list[str] | None = None) -> int:
                 for v, u in zip(vid_ids, usr_ids)
             ]
             eff_peak1 = normalize_xyz(
-                gather_origin_slices(sb["peak1_seq_by_pair"], eff_pair_keys, orig_idx, horizon=cfg.HORIZON_STEPS)
+                gather_origin_slices(
+                    sb["peak1_seq_by_pair"],
+                    eff_pair_keys,
+                    orig_idx,
+                    horizon=cfg.HORIZON_STEPS,
+                    wrap=True,
+                )
             )
             eff_conc = np.clip(
-                gather_origin_slices(sb["conc_seq_by_pair"], eff_pair_keys, orig_idx, horizon=cfg.HORIZON_STEPS),
+                gather_origin_slices(
+                    sb["conc_seq_by_pair"],
+                    eff_pair_keys,
+                    orig_idx,
+                    horizon=cfg.HORIZON_STEPS,
+                    wrap=True,
+                ),
                 0.0,
                 1.0,
             )

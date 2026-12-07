@@ -116,7 +116,7 @@ FAN_TRACK_TEST_CSV_PAIRS: tuple[tuple[str, str], ...] = (
     ("user35", "coaster"),
 )
 
-# Backup Xu_PAMI_18 test videos from the published PAMI18 / TRACK protocol.
+# Xu_PAMI_18 test videos from the published PAMI18 / TRACK protocol.
 XU_PAMI_V_TEST: tuple[str, ...] = (
     "KingKong",
     "SpaceWar2",
@@ -134,6 +134,11 @@ XU_PAMI_V_TEST: tuple[str, ...] = (
     "Symphony",
     "WaitingForLove",
 )
+
+# Canonical filename alias between TRACK trace dirs and raw PVS-HM MP4 stimuli.
+XU_PAMI_MP4_ALIASES: dict[str, str] = {
+    "NotBeAloneTonight": "Let'sNotBeAloneTonight.mp4",
+}
 
 
 @dataclass(frozen=True)
@@ -168,7 +173,7 @@ DATASETS: dict[str, DatasetSpec] = {
         track_subdir="Xu_PAMI_18",
         default_splits=("val", "test"),
         expected_steps=None,
-        citation_note="PAMI 2018 PVS-HM 360-degree head-movement dataset (backup)",
+        citation_note="PAMI 2018 PVS-HM 360-degree head-movement dataset",
         source_url="https://gitlab.com/miguelfromeror/head-motion-prediction",
     ),
 }
@@ -426,21 +431,56 @@ def build_dataset_splits(
         return splits
 
     if dataset == "xu_pami18":
-        avail_videos = sorted(tree)
-        v_test = [v for v in XU_PAMI_V_TEST if v in set(avail_videos)]
-        non_test = [v for v in avail_videos if v not in set(v_test)]
+        min_steps_req = cfg.INIT_WINDOW + cfg.END_WINDOW + 1
+        valid_videos: list[str] = []
+        for v in sorted(tree):
+            min_v_steps = min(
+                len(load_trace(dataset, v, u, root=root, cfg=cfg, validate=False)[0])
+                for u in tree[v]
+            )
+            if min_v_steps >= min_steps_req:
+                valid_videos.append(v)
+
+        if not valid_videos:
+            raise ValueError(f"No valid xu_pami18 videos with >= {min_steps_req} steps under {ds_dir / 'sampled'}")
+
+        all_users = sorted({u for v in valid_videos for u in tree[v]})
+        if len(all_users) < 2:
+            raise ValueError(f"Need >= 2 users for disjoint xu_pami18 split, got {len(all_users)}")
+        if len(valid_videos) == 75 and len(all_users) == 58:
+            missing_pairs = [v for v in valid_videos if set(tree[v]) != set(all_users)]
+            if missing_pairs:
+                raise AssertionError(f"xu_pami18 full dataset has incomplete users on videos: {missing_pairs}")
+
+        # Split discovered user IDs dynamically (never hardcode subject names).
+        u_train_raw, u_test_raw = _split_list_track(all_users, 0.5, seed=cfg.TRACK_SPLIT_SEED)
+        u_train = sorted(u_train_raw)
+        u_test = sorted(u_test_raw)
+        if not u_train or not u_test or (set(u_train) & set(u_test)):
+            raise AssertionError("xu_pami18 user split failed disjointness check")
+
+        v_test = [v for v in XU_PAMI_V_TEST if v in set(valid_videos)]
+        non_test = [v for v in valid_videos if v not in set(v_test)]
         rng = np.random.RandomState(cfg.RANDOM_SEED)
         shuffled = list(non_test)
         rng.shuffle(shuffled)
-        n_val = min(10, max(1, len(shuffled) // 6))
+        n_val = min(10, max(1, len(shuffled) // 6)) if len(shuffled) >= 2 else 0
         v_val = sorted(shuffled[:n_val])
         v_train = sorted(shuffled[n_val:])
+
+        train_pairs = ((v, u) for v in v_train for u in u_train if u in tree[v])
+        val_pairs = ((v, u) for v in v_val for u in u_train if u in tree[v])
+        test_pairs = ((v, u) for v in v_test for u in u_test if u in tree[v])
+
         splits = {
-            "train": _build_entries_from_pairs(dataset, ((v, u) for v in v_train for u in tree[v]), root, cfg),
-            "val": _build_entries_from_pairs(dataset, ((v, u) for v in v_val for u in tree[v]), root, cfg),
-            "test": _build_entries_from_pairs(dataset, ((v, u) for v in v_test for u in tree[v]), root, cfg),
+            "train": _build_entries_from_pairs(dataset, train_pairs, root, cfg),
+            "val": _build_entries_from_pairs(dataset, val_pairs, root, cfg),
+            "test": _build_entries_from_pairs(dataset, test_pairs, root, cfg),
         }
         check_val_test_disjoint(splits["val"], splits["test"])
+        check_val_test_disjoint(splits["train"], splits["test"])
+        if set(v_train) & set(v_val):
+            raise AssertionError("xu_pami18 train/val video overlap detected")
         return splits
 
     raise KeyError(f"Unsupported dataset {dataset!r}")

@@ -18,7 +18,7 @@ import numpy as np
 from vpf.coords import unit_renorm
 from vpf.metrics import fibonacci_sphere, orthodromic_distance_rad
 from vpf.protocol import DEFAULT_PROTOCOL, ProtocolConfig, normalize_xyz
-from vpf.saliency import GT_SAL_SIGMA_RAD, compute_gaussian_saliency_kernel
+from vpf.saliency import GT_SAL_SIGMA_RAD, compute_gaussian_saliency_kernel, slice_future_wrap
 
 FUSION_METHODS: tuple[str, ...] = (
     "ugate_slerp",
@@ -600,13 +600,22 @@ def gather_origin_slices(
     pair_keys: Sequence[tuple[str, str]],
     origin_indices: np.ndarray,
     horizon: int = DEFAULT_PROTOCOL.HORIZON_STEPS,
+    wrap: bool = False,
 ) -> np.ndarray:
     """Gather `(N, H, ...)` future slices `[oi+1 : oi+1+H]` across origins."""
     first_arr = next(iter(seq_by_pair.values()))
     tail_shape = first_arr.shape[1:]
     out = np.empty((len(origin_indices), horizon, *tail_shape), dtype=np.float64)
     for idx, (pkey, oi) in enumerate(zip(pair_keys, origin_indices.tolist())):
-        out[idx] = seq_by_pair[pkey][oi + 1 : oi + 1 + horizon]
+        seq = seq_by_pair[pkey]
+        if wrap:
+            out[idx] = slice_future_wrap(seq, oi, horizon)
+        else:
+            if oi < 0 or oi + 1 + horizon > seq.shape[0]:
+                raise ValueError(
+                    f"Origin slice [{oi + 1}:{oi + 1 + horizon}] out of bounds for pair {pkey} len={seq.shape[0]}"
+                )
+            out[idx] = seq[oi + 1 : oi + 1 + horizon]
     return out
 
 
@@ -622,6 +631,7 @@ def fuse_vmf_bayes_from_sequences(
     peak1_xyz: np.ndarray | None = None,
     single_peak_mode: bool = False,
     time_shuffle_kwargs: Sequence[dict[str, Any]] | None = None,
+    wrap: bool = False,
     q: np.ndarray | None = None,
     chunk_origins: int = 128,
 ) -> tuple[np.ndarray, int]:
@@ -655,6 +665,7 @@ def fuse_vmf_bayes_from_sequences(
                 pair_keys[start:end],
                 origin_indices[start:end],
                 horizon=horizon,
+                wrap=wrap,
             )
         pred_c, fb_c = fuse_vmf_bayes(
             pred_xyz[start:end],

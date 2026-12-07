@@ -66,6 +66,18 @@ CB_SAL_CANDIDATE_URLS: dict[str, list[dict[str, str]]] = {
             "note": "Upstream dataset archive containing per-frame saliency and motion maps.",
         },
     ],
+    "xu_pami18": [
+        {
+            "name": "track_gitlab",
+            "url": "https://gitlab.com/miguelfromeror/head-motion-prediction/-/tree/master/Xu_PAMI_18",
+            "note": "Repository contains 5 Hz unit-sphere head traces (sampled_dataset); raw stimuli reside in upstream archive.",
+        },
+        {
+            "name": "dhp_upstream",
+            "url": "https://github.com/YuhangSong/DHP",
+            "note": "Upstream repository documenting PVS-HM.tar.gz panoramic MP4 stimuli for Step 5 saliency extraction.",
+        },
+    ],
 }
 
 
@@ -265,7 +277,16 @@ def build_and_cache_gt_sal(
         for uid in u_train:
             _, xyz = load_trace(dataset, vid, uid, root=root, cfg=cfg, validate=True)
             k = compute_gaussian_saliency_kernel(xyz, q=q_arr, sigma_rad=GT_SAL_SIGMA_RAD)
-            sum_map = k if sum_map is None else sum_map + k
+            if sum_map is None:
+                sum_map = k
+            else:
+                if k.shape != sum_map.shape:
+                    raise ValueError(
+                        f"Trace length mismatch in build_and_cache_gt_sal for {dataset}/{vid}: "
+                        f"got kernel shape {k.shape}, expected {sum_map.shape} "
+                        f"(align per-video lengths via prepare_datasets.py)"
+                    )
+                sum_map = sum_map + k
         assert sum_map is not None
 
         tmp_path = out_path.with_suffix(".tmp.npz")
@@ -513,6 +534,24 @@ def build_cf_time_shuffle(
     return past, future
 
 
+def slice_future_wrap(arr: np.ndarray, origin_i: int, horizon: int) -> np.ndarray:
+    """Return `arr[origin_i + 1 : origin_i + 1 + horizon]`, wrapping modulo `arr.shape[0]` only when shorter.
+
+    Used strictly by variable-length `cf_other_video` counterfactuals so fixed-length
+    datasets and long-enough donor sequences remain bit-for-bit identical.
+    """
+    a = np.asarray(arr)
+    t_len = int(a.shape[0])
+    if t_len <= 0:
+        raise ValueError(f"Cannot slice empty sequence with shape {a.shape}")
+    start = int(origin_i) + 1
+    end = start + int(horizon)
+    if 0 <= start and end <= t_len:
+        return a[start:end]
+    idx = (start + np.arange(int(horizon), dtype=np.int64)) % t_len
+    return a[idx]
+
+
 def build_condition_covariate_arrays(
     *,
     dataset: str,
@@ -551,6 +590,11 @@ def build_condition_covariate_arrays(
         p_res = feat_v["resultant_xyz"][origin_i - m_history : origin_i + 1]
 
         if condition == "factual":
+            if origin_i < m_history or origin_i + 1 + horizon > feat_v["peak1_xyz"].shape[0]:
+                raise ValueError(
+                    f"Factual origin_i={origin_i} out of bounds for sequence len={feat_v['peak1_xyz'].shape[0]}, "
+                    f"m_history={m_history}, horizon={horizon}"
+                )
             f_peak = feat_v["peak1_xyz"][origin_i + 1 : origin_i + 1 + horizon]
             f_conc = feat_v["concentration"][origin_i + 1 : origin_i + 1 + horizon]
             f_res = feat_v["resultant_xyz"][origin_i + 1 : origin_i + 1 + horizon]
@@ -560,9 +604,9 @@ def build_condition_covariate_arrays(
             other_vid = other_video_map[vid]
             other_key_u = "*" if shared_user_key and (other_vid, "*") in features_by_pair else uid
             feat_o = features_by_pair[(other_vid, other_key_u)]
-            f_peak = feat_o["peak1_xyz"][origin_i + 1 : origin_i + 1 + horizon]
-            f_conc = feat_o["concentration"][origin_i + 1 : origin_i + 1 + horizon]
-            f_res = feat_o["resultant_xyz"][origin_i + 1 : origin_i + 1 + horizon]
+            f_peak = slice_future_wrap(feat_o["peak1_xyz"], origin_i, horizon)
+            f_conc = slice_future_wrap(feat_o["concentration"], origin_i, horizon)
+            f_res = slice_future_wrap(feat_o["resultant_xyz"], origin_i, horizon)
         else:
             stacked_v = np.concatenate(
                 [feat_v["peak1_xyz"], feat_v["concentration"][:, None], feat_v["resultant_xyz"]],

@@ -61,12 +61,109 @@ def _copy_or_link(src: Path, dst: Path, mode: str, force: bool) -> None:
         shutil.copy2(src, dst)
 
 
+def _count_nonempty_lines(path: Path) -> int:
+    with path.open("r", encoding="utf-8") as f:
+        return sum(1 for ln in f if ln.strip())
+
+
+def _write_trimmed_trace(src: Path, dst: Path, max_rows: int, force: bool) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        if not force:
+            return
+        dst.unlink()
+    lines = [ln for ln in src.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    tmp = dst.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines[:max_rows]) + "\n", encoding="utf-8")
+    tmp.replace(dst)
+
+
+def _unlink_dir_entries(path: Path) -> None:
+    """Remove a directory tree safely without following symlinks outside it."""
+    if not path.exists():
+        return
+    for item in path.iterdir():
+        if item.is_symlink() or item.is_file():
+            item.unlink()
+        elif item.is_dir():
+            _unlink_dir_entries(item)
+    path.rmdir()
+
+
+def _sanitize_xu_sampled_dir(
+    sampled_dir: Path,
+    min_steps_req: int,
+) -> tuple[list[dict[str, object]], int, list[dict[str, object]]]:
+    """Filter <56-step videos and trim per-video traces longer than `T_common(v)` in place."""
+    excluded_videos: list[dict[str, object]] = []
+    trimmed_videos: list[dict[str, object]] = []
+    n_trimmed_total = 0
+
+    for vid_dir in sorted(p for p in sampled_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        trace_files = sorted(p for p in vid_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+        if not trace_files:
+            continue
+        row_counts: dict[Path, int] = {}
+        for tf in trace_files:
+            if tf.suffix == ".npz":
+                import numpy as np
+
+                with np.load(tf) as d:
+                    row_counts[tf] = int(d["timestamps"].shape[0])
+            else:
+                row_counts[tf] = _count_nonempty_lines(tf)
+        min_steps_v = min(row_counts.values())
+        max_steps_v = max(row_counts.values())
+        if min_steps_v < min_steps_req:
+            excluded_videos.append(
+                {
+                    "video_id": vid_dir.name,
+                    "min_steps": int(min_steps_v),
+                    "reason": f"n_steps < {min_steps_req} (0 valid origins)",
+                }
+            )
+            _unlink_dir_entries(vid_dir)
+            continue
+
+        if max_steps_v > min_steps_v:
+            n_trimmed_vid = 0
+            for tf in trace_files:
+                if row_counts[tf] > min_steps_v:
+                    if tf.suffix == ".npz":
+                        import numpy as np
+
+                        with np.load(tf) as d:
+                            t_arr = d["timestamps"][:min_steps_v]
+                            xyz_arr = d["xyz"][:min_steps_v]
+                        tmp = tf.with_suffix(".tmp.npz")
+                        np.savez_compressed(tmp, timestamps=t_arr, xyz=xyz_arr)
+                        tmp.replace(tf)
+                    else:
+                        lines = [ln for ln in tf.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                        tmp = tf.with_suffix(".tmp")
+                        tmp.write_text("\n".join(lines[:min_steps_v]) + "\n", encoding="utf-8")
+                        tmp.replace(tf)
+                    n_trimmed_vid += 1
+                    n_trimmed_total += 1
+            trimmed_videos.append(
+                {
+                    "video_id": vid_dir.name,
+                    "n_trimmed_traces": int(n_trimmed_vid),
+                    "common_steps": int(min_steps_v),
+                    "max_original_steps": int(max_steps_v),
+                }
+            )
+    return excluded_videos, n_trimmed_total, trimmed_videos
+
+
 def _import_from_track_subdir(
     track_ds_dir: Path,
     dst_ds_dir: Path,
     link_mode: str,
     force: bool,
-) -> int:
+    dataset: str = "",
+    min_steps_req: int = 0,
+) -> tuple[int, list[dict[str, object]], int, list[dict[str, object]]]:
     src_sampled = track_ds_dir / "sampled_dataset"
     if not src_sampled.is_dir():
         raise FileNotFoundError(f"Expected sampled_dataset directory under {track_ds_dir}")
@@ -74,10 +171,54 @@ def _import_from_track_subdir(
     dst_sampled = dst_ds_dir / "sampled"
     dst_sampled.mkdir(parents=True, exist_ok=True)
     n_files = 0
+    excluded_videos: list[dict[str, object]] = []
+    trimmed_videos: list[dict[str, object]] = []
+    n_trimmed_total = 0
+
     for vid_dir in sorted(p for p in src_sampled.iterdir() if p.is_dir() and not p.name.startswith(".")):
-        for trace_file in sorted(p for p in vid_dir.iterdir() if p.is_file() and not p.name.startswith(".")):
-            _copy_or_link(trace_file, dst_sampled / vid_dir.name / trace_file.name, link_mode, force)
-            n_files += 1
+        trace_files = sorted(p for p in vid_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+        if not trace_files:
+            continue
+
+        if dataset == "xu_pami18":
+            row_counts = {tf: _count_nonempty_lines(tf) for tf in trace_files}
+            min_steps_v = min(row_counts.values())
+            max_steps_v = max(row_counts.values())
+            if min_steps_req > 0 and min_steps_v < min_steps_req:
+                excluded_videos.append(
+                    {
+                        "video_id": vid_dir.name,
+                        "min_steps": int(min_steps_v),
+                        "reason": f"n_steps < {min_steps_req} (0 valid origins)",
+                    }
+                )
+                if force:
+                    _unlink_dir_entries(dst_sampled / vid_dir.name)
+                continue
+
+            n_trimmed_vid = 0
+            for tf in trace_files:
+                dst_path = dst_sampled / vid_dir.name / tf.name
+                if row_counts[tf] > min_steps_v:
+                    _write_trimmed_trace(tf, dst_path, min_steps_v, force=force)
+                    n_trimmed_vid += 1
+                    n_trimmed_total += 1
+                else:
+                    _copy_or_link(tf, dst_path, link_mode, force)
+                n_files += 1
+            if n_trimmed_vid > 0:
+                trimmed_videos.append(
+                    {
+                        "video_id": vid_dir.name,
+                        "n_trimmed_traces": int(n_trimmed_vid),
+                        "common_steps": int(min_steps_v),
+                        "max_original_steps": int(max_steps_v),
+                    }
+                )
+        else:
+            for trace_file in trace_files:
+                _copy_or_link(trace_file, dst_sampled / vid_dir.name / trace_file.name, link_mode, force)
+                n_files += 1
 
     raw_dir = dst_ds_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -85,7 +226,7 @@ def _import_from_track_subdir(
         src_csv = track_ds_dir / fname
         if src_csv.is_file():
             _copy_or_link(src_csv, raw_dir / dst_name, mode="copy", force=force)
-    return n_files
+    return n_files, excluded_videos, n_trimmed_total, trimmed_videos
 
 
 def _clone_track_sparse(datasets: list[str], tmp_dir: Path) -> Path:
@@ -135,17 +276,41 @@ def prepare_one_dataset(
             "see docs/data_licenses.md for upstream archive retrieval details."
         )
 
+    min_steps_req = DEFAULT_PROTOCOL.INIT_WINDOW + DEFAULT_PROTOCOL.END_WINDOW + 1
+    excluded_videos: list[dict[str, object]] = []
+    n_trimmed_traces = 0
+    trimmed_videos: list[dict[str, object]] = []
+
     if track_root is not None:
         track_ds_dir = track_root / spec.track_subdir
-        _import_from_track_subdir(track_ds_dir, ds_dir, link_mode=link_mode, force=force)
+        _, excluded_videos, n_trimmed_traces, trimmed_videos = _import_from_track_subdir(
+            track_ds_dir,
+            ds_dir,
+            link_mode=link_mode,
+            force=force,
+            dataset=dataset,
+            min_steps_req=min_steps_req,
+        )
         provenance_source = f"local_track_root ({spec.source_url})"
     elif has_sampled and source in ("auto", "local"):
+        if dataset == "xu_pami18":
+            excluded_videos, n_trimmed_traces, trimmed_videos = _sanitize_xu_sampled_dir(
+                sampled_dir,
+                min_steps_req=min_steps_req,
+            )
         provenance_source = f"existing_sampled ({spec.source_url})"
     elif source in ("auto", "track_gitlab"):
         if gitlab_repo is None:
             raise RuntimeError("Missing cloned TRACK GitLab repository")
         track_ds_dir = gitlab_repo / spec.track_subdir
-        _import_from_track_subdir(track_ds_dir, ds_dir, link_mode="copy", force=force)
+        _, excluded_videos, n_trimmed_traces, trimmed_videos = _import_from_track_subdir(
+            track_ds_dir,
+            ds_dir,
+            link_mode="copy",
+            force=force,
+            dataset=dataset,
+            min_steps_req=min_steps_req,
+        )
         provenance_source = f"track_gitlab ({TRACK_GITLAB_URL})"
     else:
         raise FileNotFoundError(f"No populated sampled/ directory under {ds_dir} for --source {source}")
@@ -191,6 +356,18 @@ def prepare_one_dataset(
                 raise AssertionError(f"fan_nossdav17 split {sp!r} count {actual} != expected {count}")
         if "test_nossdav_csv" in splits and len(splits["test_nossdav_csv"]) != 24:
             raise AssertionError(f"fan_nossdav17 test_nossdav_csv count {len(splits['test_nossdav_csv'])} != 24")
+    if dataset == "xu_pami18" and len(tree) == 75 and len(all_users) == 58:
+        expected = {"train": 1450, "val": 290, "test": 435}
+        expected_origins = {"train": 108025, "val": 27695, "test": 26100}
+        for sp, count in expected.items():
+            actual = len(splits[sp])
+            if actual != count:
+                raise AssertionError(f"xu_pami18 split {sp!r} count {actual} != expected {count}")
+            actual_origins = sum(e.n_origins for e in splits[sp])
+            if actual_origins != expected_origins[sp]:
+                raise AssertionError(
+                    f"xu_pami18 split {sp!r} origins {actual_origins} != expected {expected_origins[sp]}"
+                )
 
     splits_dir = ds_dir / "splits"
     split_meta: dict[str, dict[str, object]] = {}
@@ -214,6 +391,9 @@ def prepare_one_dataset(
         "n_videos": len(tree),
         "n_users": len(all_users),
         "n_traces": n_traces,
+        "excluded_videos": excluded_videos,
+        "trimmed_traces": n_trimmed_traces,
+        "trimmed_videos": trimmed_videos,
         "sampled_sha256": _sampled_tree_sha256(sampled_dir),
         "splits": split_meta,
         "validation": {
