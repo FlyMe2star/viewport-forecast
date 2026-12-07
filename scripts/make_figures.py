@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import matplotlib
+from matplotlib.lines import Line2D
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -486,8 +487,9 @@ def plot_s2_val_calibration(
     s1_val: RunBundle | None,
     s0: RunBundle | None,
     outdir: Path,
+    s1_cf_val: RunBundle | None = None,
 ) -> list[Path]:
-    """Compare S2 candidate fusion methods and calibration scopes on validation."""
+    """Compare S2 candidate fusion methods, Static + Sal, and Saliency-Only on validation."""
     metric = _pick_metric_field(s2_val.records, ("ortho_rad_5s", "ortho_rad_mean_all", "ortho_rad_1s"))
     if metric is None:
         print("[notice] Skipping fig_s2_val_calibration: no finite orthodromic metric.")
@@ -512,6 +514,38 @@ def plot_s2_val_calibration(
     if s2_val.frozen_spec:
         winner_method = s2_val.frozen_spec.get("fusion_method")
 
+    static_sal_vals: dict[str, float] = {}
+    for sc, ss_var in (("pooled", "static_plus_sal_pooled"), ("per_dataset", "static_plus_sal_per_dataset")):
+        if sc not in scopes:
+            continue
+        ss_list = [
+            v
+            for r in s2_val.records
+            if r.get("base_model") == "static"
+            and r.get("variant") == ss_var
+            and r.get("sal_source", sal_src) == sal_src
+            if (v := finite_float(r, metric)) is not None
+        ]
+        if ss_list:
+            static_sal_vals[label_variant(sc)] = float(np.mean(ss_list))
+
+    val_ds = sorted({str(r["dataset"]) for r in sweep_sal if "dataset" in r})
+    sal_only_ref: float | None = None
+    if s1_cf_val is not None and val_ds:
+        so_vals = [
+            v
+            for ds in val_ds
+            for r in s1_cf_val.records
+            if r.get("dataset") == ds
+            and r.get("split") == "val"
+            and r.get("model") == "sal_only_peak1"
+            and r.get("condition") == "factual"
+            and r.get("sal_source", sal_src) == sal_src
+            if (v := finite_float(r, metric)) is not None
+        ]
+        if so_vals:
+            sal_only_ref = float(np.mean(so_vals))
+
     panels: list[tuple[str, dict[str, dict[str, float]], float | None]] = []
     for mod in models:
         sub = [r for r in sweep_sal if r.get("base_model") == mod]
@@ -530,6 +564,8 @@ def plot_s2_val_calibration(
             if vals:
                 m_lbl = label_method(m) + ("*" if m == winner_method else "")
                 groups[m_lbl] = vals
+        if static_sal_vals:
+            groups["Static + Sal"] = dict(static_sal_vals)
 
         s1_ref = None
         if s1_val is not None:
@@ -564,11 +600,16 @@ def plot_s2_val_calibration(
         return []
 
     scope_labels = [label_variant(sc) for sc in scopes]
-    ncols = min(len(panels), 2)
-    aspect = 0.56 if ncols == 1 else 0.54
+    has_wide_groups = any(len(g) >= 5 for _, g, _ in panels)
+    ncols = 1 if (len(panels) <= 1 or has_wide_groups) else min(len(panels), 2)
+    aspect = 0.40 if (ncols == 1 and len(panels) > 1) else (0.56 if ncols == 1 else 0.54)
     nrows = int(math.ceil(len(panels) / ncols))
     w, h = pu.figsize("lncs", frac=1.0, aspect=aspect)
     fig, axes = plt.subplots(nrows, ncols, figsize=(w, h * nrows), squeeze=False)
+    short_y = {"ortho_rad_5s": "Val 5s ortho (rad)", "ortho_rad_mean_all": "Val mean ortho (rad)", "ortho_rad_1s": "Val 1s ortho (rad)"}.get(
+        metric, f"Val {metric}"
+    )
+    use_supy = ncols == 1 and len(panels) > 1
     for idx, (ptitle, groups, s1_ref) in enumerate(panels):
         ax = axes[idx // ncols][idx % ncols]
         pu.grouped_bars(
@@ -578,12 +619,14 @@ def plot_s2_val_calibration(
             ours=label_variant("pooled") if label_variant("pooled") in scope_labels else None,
             better="lower",
             fmt="{:.3f}",
-            ylabel=f"Macro val {metric}",
+            ylabel="" if use_supy else short_y,
             legend=False,
         )
-        if idx % ncols > 0:
+        if use_supy:
             ax.set_ylabel("")
-        if len(groups) >= 3:
+        elif idx % ncols > 0:
+            ax.set_ylabel("")
+        if ncols > 1 and len(groups) >= 3:
             plt.setp(ax.get_xticklabels(), rotation=18, ha="right")
         if s1_ref is not None:
             ax.axhline(s1_ref, color=pu.MUTED, ls="--", lw=0.8, zorder=2)
@@ -591,27 +634,40 @@ def plot_s2_val_calibration(
                 f"S1 ZS ({s1_ref:.3f})",
                 (0.98, s1_ref),
                 xycoords=("axes fraction", "data"),
-                xytext=(0, 2),
+                xytext=(0, 3),
                 textcoords="offset points",
                 ha="right",
                 va="bottom",
                 fontsize=6.0,
                 color=pu.MUTED,
             )
+        if sal_only_ref is not None:
+            ax.axhline(sal_only_ref, color=pu.CYCLE[2], ls="-.", lw=1.0, zorder=4)
         ymax = max(v for g in groups.values() for v in g.values())
         if s1_ref is not None:
             ymax = max(ymax, s1_ref)
-        ax.set_ylim(0.0, ymax * 1.22 if ymax > 0 else 1.0)
+        if sal_only_ref is not None:
+            ymax = max(ymax, sal_only_ref)
+        ax.set_ylim(0.0, ymax * 1.28 if ymax > 0 else 1.0)
         ax.set_title(ptitle)
 
     for j in range(len(panels), nrows * ncols):
         axes[j // ncols][j % ncols].set_visible(False)
 
+    if use_supy:
+        fig.supylabel(f"{short_y} (lower is better)")
+
     handles, labels = axes[0][0].get_legend_handles_labels()
+    if sal_only_ref is not None:
+        handles.append(Line2D([0], [0], color=pu.CYCLE[2], ls="-.", lw=1.0))
+        labels.append(f"Sal-Only ({sal_only_ref:.3f})")
     if handles:
         fig.legend(handles, labels, loc="outside upper center", ncol=min(len(labels), 3))
     verdict = s2_val.frozen_spec.get("val_gate_verdict", "") if s2_val.frozen_spec else ""
-    note = f"Source: exp2_fusion/{s2_val.path.name} ({sal_src})" + (f" | {verdict}" if verdict else "")
+    src_str = f"exp2_fusion/{s2_val.path.name}" + (
+        f" + exp1_content_cf/{s1_cf_val.path.name}" if sal_only_ref is not None and s1_cf_val is not None else ""
+    )
+    note = f"Source: {src_str} ({sal_src})" + (f" | {verdict}" if verdict else "")
     pu.corner_note(fig, note)
     return _save_and_close(fig, outdir / "fig_s2_val_calibration.pdf")
 
@@ -621,8 +677,9 @@ def plot_s2_fusion_comparison(
     s1_test: RunBundle | None,
     s0: RunBundle | None,
     outdir: Path,
+    s1_cf_test: RunBundle | None = None,
 ) -> list[Path]:
-    """Compare S2 fused forecasts against S1 zero-shot and S0 baselines on test."""
+    """Compare S2 fused forecasts against S1 zero-shot, Saliency-Only, Static + Sal, and S0 Static on test."""
     main_recs = [r for r in s2_test.records if r.get("variant") == "main"]
     if not main_recs:
         print("[notice] Skipping fig_s2_fusion_comparison: no variant=='main' records in S2 run.")
@@ -632,14 +689,17 @@ def plot_s2_fusion_comparison(
     base_models = sorted({str(r["base_model"]) for r in main_recs}, key=lambda m: order_rank(m, MODEL_ORDER))
     sal_src = "gt_sal" if any(r.get("sal_source") == "gt_sal" for r in main_recs) else str(main_recs[0].get("sal_source", "gt_sal"))
     s1_by_key = s1_test.by_key() if s1_test is not None else {}
+    fms = {str(r.get("fusion_method", "")) for r in main_recs if r.get("fusion_method")}
+    s2_label = f"S2 {label_method(next(iter(fms)))}" if len(fms) == 1 else "S2 Fusion"
 
     # Check if we have multi-point horizon curves (cells or >=2 checkpoints) or single-point summaries.
     sample_xs, _, _ = extract_horizon_curve(s2_test, main_recs[0])
     if sample_xs.size >= 2:
         panels: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
-        method_order = ["S2 Fusion", "S1 Zero-Shot", "Static + Sal", "Static"]
-        pairs = {"S2 Fusion": "S1 Zero-Shot"}
+        method_order = [s2_label, "S1 Zero-Shot", "Static + Sal", "Static", "Saliency-Only"]
+        pairs = {s2_label: "S1 Zero-Shot"}
         used_cells = False
+        added_sal_only = False
         multi_mod = len(base_models) > 1
 
         for ds, sp in ds_sps:
@@ -664,7 +724,7 @@ def plot_s2_fusion_comparison(
                 xs, ys, from_cell = extract_horizon_curve(s2_test, r_main)
                 if xs.size > 0:
                     used_cells = used_cells or from_cell
-                    p_map["S2 Fusion"] = (xs, ys)
+                    p_map[s2_label] = (xs, ys)
 
                 s1_parent_key = r_main.get("s1_parent_key")
                 if s1_test is not None and isinstance(s1_parent_key, str) and s1_parent_key in s1_by_key:
@@ -695,6 +755,23 @@ def plot_s2_fusion_comparison(
                             used_cells = used_cells or fc_0
                             p_map["Static"] = (xs_0, ys_0)
 
+                if s1_cf_test is not None:
+                    sal_only = [
+                        r
+                        for r in s1_cf_test.records
+                        if r.get("dataset") == ds
+                        and r.get("split") == sp
+                        and r.get("model") == "sal_only_peak1"
+                        and r.get("condition") == "factual"
+                        and r.get("sal_source", sal_src) == sal_src
+                    ]
+                    if sal_only:
+                        xs_so, ys_so, fc_so = extract_horizon_curve(s1_cf_test, sal_only[0])
+                        if xs_so.size > 0:
+                            used_cells = used_cells or fc_so
+                            p_map["Saliency-Only"] = (xs_so, ys_so)
+                            added_sal_only = True
+
                 if p_map:
                     panels[title] = p_map
 
@@ -705,17 +782,20 @@ def plot_s2_fusion_comparison(
         fig, _ = pu.compare_panels(
             panels,
             methods=active_methods,
-            ours="S2 Fusion" if "S2 Fusion" in active_methods else None,
+            ours=s2_label if s2_label in active_methods else None,
             pairs=active_pairs,
             xlabel="Horizon (s)",
             ylabel="Ortho error (rad)",
             better="lower",
             ncols=ncols,
             aspect=aspect,
-            legend_ncol=min(len(active_methods), 4),
+            legend_ncol=min(len(active_methods), 3),
         )
         src_note = "full curves (cells)" if used_cells else "checkpoints (metrics.jsonl)"
-        pu.corner_note(fig, f"Source: exp2_fusion/{s2_test.path.name} ({src_note})")
+        src_parts = [f"exp2_fusion/{s2_test.path.name}"]
+        if added_sal_only and s1_cf_test is not None:
+            src_parts.append(f"exp1_content_cf/{s1_cf_test.path.name}")
+        pu.corner_note(fig, f"Source: {' + '.join(src_parts)} ({src_note})")
         return _save_and_close(fig, outdir / "fig_s2_fusion_comparison.pdf")
 
     # Fallback for tiny fixtures providing only a single scalar metric (e.g. ortho_rad_5s).
@@ -725,6 +805,7 @@ def plot_s2_fusion_comparison(
         return []
 
     groups: dict[str, dict[str, float]] = {}
+    added_sal_only_fb = False
     for ds, sp in ds_sps:
         g_name = f"{label_dataset(ds)}\n{label_split(sp)}"
         vals: dict[str, float] = {}
@@ -739,6 +820,29 @@ def plot_s2_fusion_comparison(
                     v1 = finite_float(s1_by_key[pk], metric)
                     if v1 is not None:
                         vals[label_method(mod)] = v1
+        st_sal = [
+            r
+            for r in s2_test.records
+            if r.get("dataset") == ds
+            and r.get("split") == sp
+            and r.get("variant") == "static_plus_sal"
+            and r.get("sal_source", sal_src) == sal_src
+        ]
+        if st_sal and (v_ss := finite_float(st_sal[0], metric)) is not None:
+            vals["Static + Sal"] = v_ss
+        if s1_cf_test is not None:
+            sal_only = [
+                r
+                for r in s1_cf_test.records
+                if r.get("dataset") == ds
+                and r.get("split") == sp
+                and r.get("model") == "sal_only_peak1"
+                and r.get("condition") == "factual"
+                and r.get("sal_source", sal_src) == sal_src
+            ]
+            if sal_only and (v_so := finite_float(sal_only[0], metric)) is not None:
+                vals["Saliency-Only"] = v_so
+                added_sal_only_fb = True
         if s0 is not None:
             st_s0 = [r for r in s0.records if r.get("dataset") == ds and r.get("split") == sp and r.get("baseline") == "static"]
             if st_s0 and (v0 := finite_float(st_s0[0], metric)) is not None:
@@ -768,12 +872,19 @@ def plot_s2_fusion_comparison(
     )
     ymax = max(v for g in groups.values() for v in g.values())
     ax.set_ylim(0.0, ymax * 1.24 if ymax > 0 else 1.0)
-    pu.corner_note(fig, f"Source: exp2_fusion/{s2_test.path.name}")
+    src_parts_fb = [f"exp2_fusion/{s2_test.path.name}"]
+    if added_sal_only_fb and s1_cf_test is not None:
+        src_parts_fb.append(f"exp1_content_cf/{s1_cf_test.path.name}")
+    pu.corner_note(fig, f"Source: {' + '.join(src_parts_fb)}")
     return _save_and_close(fig, outdir / "fig_s2_fusion_comparison.pdf")
 
 
-def plot_s2_ablations_cf(s2_test: RunBundle, outdir: Path) -> list[Path]:
-    """Ranked horizontal bars for S2 ablations and counterfactual perturbations."""
+def plot_s2_ablations_cf(
+    s2_test: RunBundle,
+    outdir: Path,
+    s1_cf_test: RunBundle | None = None,
+) -> list[Path]:
+    """Ranked horizontal bars for S2 ablations, counterfactuals, Static + Sal, and Saliency-Only."""
     ab_variants = {
         "ablate_no_content",
         "ablate_no_ugate",
@@ -799,17 +910,43 @@ def plot_s2_ablations_cf(s2_test: RunBundle, outdir: Path) -> list[Path]:
 
     # Build one panel per base_model (macro-averaged over available splits in this RunDir).
     panel_data: list[tuple[str, dict[str, float]]] = []
+    added_sal_only = False
     for mod in base_models:
+        mod_recs = [r for r in sub_all if r.get("base_model") == mod]
+        mod_ds_sps = {(str(r.get("dataset", "")), str(r.get("split", ""))) for r in mod_recs}
         vals_by_var: dict[str, float] = {}
         for var in var_order:
             vs = [
                 v
-                for r in sub_all
-                if r.get("base_model") == mod and r.get("variant") == var
+                for r in mod_recs
+                if r.get("variant") == var
                 if (v := finite_float(r, metric)) is not None
             ]
             if vs:
                 vals_by_var[label_variant(var)] = float(np.mean(vs))
+        ss_vals = [
+            v
+            for r in s2_test.records
+            if r.get("variant") == "static_plus_sal"
+            and r.get("sal_source", sal_src) == sal_src
+            and (str(r.get("dataset", "")), str(r.get("split", ""))) in mod_ds_sps
+            if (v := finite_float(r, metric)) is not None
+        ]
+        if ss_vals:
+            vals_by_var[label_variant("static_plus_sal")] = float(np.mean(ss_vals))
+        if s1_cf_test is not None:
+            so_vals = [
+                v
+                for r in s1_cf_test.records
+                if r.get("model") == "sal_only_peak1"
+                and r.get("condition") == "factual"
+                and r.get("sal_source", sal_src) == sal_src
+                and (str(r.get("dataset", "")), str(r.get("split", ""))) in mod_ds_sps
+                if (v := finite_float(r, metric)) is not None
+            ]
+            if so_vals:
+                vals_by_var[label_method("sal_only_peak1")] = float(np.mean(so_vals))
+                added_sal_only = True
         if len(vals_by_var) >= 2:
             panel_data.append((label_method(mod), vals_by_var))
 
@@ -847,7 +984,10 @@ def plot_s2_ablations_cf(s2_test: RunBundle, outdir: Path) -> list[Path]:
     for j in range(len(panel_data), nrows * ncols):
         axes[j // ncols][j % ncols].set_visible(False)
 
-    pu.corner_note(fig, f"Source: exp2_fusion/{s2_test.path.name} ({sal_src})")
+    src_str = f"exp2_fusion/{s2_test.path.name}" + (
+        f" + exp1_content_cf/{s1_cf_test.path.name}" if added_sal_only and s1_cf_test is not None else ""
+    )
+    pu.corner_note(fig, f"Source: {src_str} ({sal_src})")
     return _save_and_close(fig, outdir / "fig_s2_ablations_cf.pdf")
 
 
@@ -1001,10 +1141,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if runs["s1_cf_test"] is not None:
         written.extend(_plot_content_cf(runs["s1_cf_test"], outdir, "fig_s1_content_cf"))
     if runs["s2_val"] is not None:
-        written.extend(plot_s2_val_calibration(runs["s2_val"], runs["s1_val"], runs["s0"], outdir))
+        written.extend(plot_s2_val_calibration(runs["s2_val"], runs["s1_val"], runs["s0"], outdir, s1_cf_val=runs["s1_cf_val"]))
     if runs["s2_test"] is not None:
-        written.extend(plot_s2_fusion_comparison(runs["s2_test"], runs["s1_test"], runs["s0"], outdir))
-        written.extend(plot_s2_ablations_cf(runs["s2_test"], outdir))
+        written.extend(plot_s2_fusion_comparison(runs["s2_test"], runs["s1_test"], runs["s0"], outdir, s1_cf_test=runs["s1_cf_test"]))
+        written.extend(plot_s2_ablations_cf(runs["s2_test"], outdir, s1_cf_test=runs["s1_cf_test"]))
         written.extend(plot_s2_latency(runs["s2_test"], outdir))
 
     print(f"[done] Generated {len(written)} figure files under {outdir}")

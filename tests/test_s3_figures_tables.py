@@ -471,6 +471,10 @@ def test_full_s0_s1_s2_synthetic_without_cells(tmp_path: Path):
     assert len(fused_c2) == 1
     assert fused_c2[0]["delta_vs_s1_5s"] == "-0.1000"
     assert "[" not in fused_c2[0]["delta_vs_s1_5s"]
+    sal_only_rows = [r for r in s2_rows if r["dataset"] == "David-MMSys18" and r["split"] == "Test" and r["method"] == "Saliency-Only"]
+    static_sal_rows = [r for r in s2_rows if r["dataset"] == "David-MMSys18" and r["split"] == "Test" and r["method"] == "Static + Sal"]
+    assert len(sal_only_rows) == 1
+    assert len(static_sal_rows) == 1
 
     assert "PASS_TO_FREEZE" in (tbl_out / "table_s2_val_calibration.md").read_text(encoding="utf-8")
 
@@ -617,4 +621,122 @@ def test_stage3a_rclone_cell_executes_with_mocks(monkeypatch: pytest.MonkeyPatch
     assert [sys.executable, "scripts/make_figures.py", "--results-dir", str(res_dir), "--outdir", str(res_dir / "reports" / "figures")] in calls
     assert [sys.executable, "scripts/make_tables.py", "--results-dir", str(res_dir), "--outdir", str(res_dir / "reports" / "tables")] in calls
     assert ["rclone", "copy", str(res_dir / "reports"), "gdrive:vpf/results/reports", "--fast-list"] in calls
+
+
+def test_s2_tables_and_figures_include_saliency_only_and_bold_true_best(tmp_path: Path):
+    """Regenerated S2 fusion/CF tables and figures must include Saliency-Only and Static + Sal and bold all baselines."""
+    res_dir = tmp_path / "results"
+    _populate_synthetic_s0(res_dir)
+    _populate_synthetic_s1(res_dir)
+    _populate_synthetic_s1_cf(res_dir)
+    _populate_synthetic_s2(res_dir)
+
+    # Override david_mmsys18/test sal_only_peak1 so it clearly wins 5s ortho (mirroring real test metrics).
+    cf_path = res_dir / "exp1_content_cf" / "test_frozen" / "metrics.jsonl"
+    cf_rows = [json.loads(line) for line in cf_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    for r in cf_rows:
+        if r["dataset"] == "david_mmsys18" and r["split"] == "test" and r["model"] == "sal_only_peak1":
+            r.update(
+                {
+                    "ortho_rad_h02s": 0.9000,
+                    "ortho_rad_1s": 0.8800,
+                    "ortho_rad_2s": 0.8400,
+                    "ortho_rad_3s": 0.8000,
+                    "ortho_rad_5s": 0.7500,
+                    "ortho_rad_mean_all": 0.8300,
+                    "fov_iou_5s": 0.6800,
+                    "tile_hit_5s": 0.7900,
+                }
+            )
+    _write_jsonl(cf_path, cf_rows)
+
+    fig_out = tmp_path / "figs"
+    tbl_out = tmp_path / "tables"
+    subprocess.run(
+        [sys.executable, str(MAKE_FIGURES), "--results-dir", str(res_dir), "--outdir", str(fig_out)],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+    subprocess.run(
+        [sys.executable, str(MAKE_TABLES), "--results-dir", str(res_dir), "--outdir", str(tbl_out)],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+
+    # Check table_s2_fusion.md includes Saliency-Only and Static + Sal and bolds sal_only at 5s on David Test.
+    s2_md = (tbl_out / "table_s2_fusion.md").read_text(encoding="utf-8")
+    assert "Saliency-Only" in s2_md
+    assert "Static + Sal" in s2_md
+    david_test_sal_lines = [
+        ln for ln in s2_md.splitlines() if "David-MMSys18" in ln and re.search(r"\|\s*Test\s*\|", ln) and "Saliency-Only" in ln
+    ]
+    assert len(david_test_sal_lines) == 1
+    assert "**0.7500**" in david_test_sal_lines[0]
+    david_test_fusion_lines = [
+        ln for ln in s2_md.splitlines() if "David-MMSys18" in ln and re.search(r"\|\s*Test\s*\|", ln) and "UGate-SLERP" in ln
+    ]
+    assert len(david_test_fusion_lines) == 2
+    assert all("**0.8600**" not in ln for ln in david_test_fusion_lines)
+
+    s2_tex = (tbl_out / "table_s2_fusion.tex").read_text(encoding="utf-8")
+    assert "\\textbf{0.7500}" in s2_tex
+
+    # Check table_s1_content_cf.md also no longer excludes Saliency-Only from bolding.
+    cf_md = (tbl_out / "table_s1_content_cf.md").read_text(encoding="utf-8")
+    assert "excluded from bolding" not in cf_md
+    cf_sal_lines = [
+        ln for ln in cf_md.splitlines() if "David-MMSys18" in ln and re.search(r"\|\s*Test\s*\|", ln) and "Saliency-Only" in ln
+    ]
+    assert len(cf_sal_lines) == 1
+    assert "**0.7500**" in cf_sal_lines[0]
+
+    # Single-scalar fallback plot with static_plus_sal + sal_only_peak1.
+    min_res = tmp_path / "minimal_scalar"
+    _write_jsonl(
+        min_res / "exp2_fusion" / "test_frozen" / "metrics.jsonl",
+        [
+            {
+                "key": "david_mmsys18__test__chronos2__gt_sal__ugate_slerp__main",
+                "dataset": "david_mmsys18",
+                "split": "test",
+                "base_model": "chronos2",
+                "sal_source": "gt_sal",
+                "fusion_method": "ugate_slerp",
+                "variant": "main",
+                "ortho_rad_5s": 0.90,
+            },
+            {
+                "key": "david_mmsys18__test__static__gt_sal__ugate_slerp__static_plus_sal",
+                "dataset": "david_mmsys18",
+                "split": "test",
+                "base_model": "static",
+                "sal_source": "gt_sal",
+                "fusion_method": "ugate_slerp",
+                "variant": "static_plus_sal",
+                "ortho_rad_5s": 0.88,
+            },
+        ],
+    )
+    _write_jsonl(
+        min_res / "exp1_content_cf" / "test_frozen" / "metrics.jsonl",
+        [
+            {
+                "key": "david_mmsys18__test__sal_only_peak1__gt_sal__peak1__factual",
+                "dataset": "david_mmsys18",
+                "split": "test",
+                "model": "sal_only_peak1",
+                "sal_source": "gt_sal",
+                "cov_repr": "peak1",
+                "condition": "factual",
+                "ortho_rad_5s": 0.75,
+            }
+        ],
+    )
+    min_fig_out = tmp_path / "min_figs"
+    subprocess.run(
+        [sys.executable, str(MAKE_FIGURES), "--results-dir", str(min_res), "--outdir", str(min_fig_out)],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+    assert (min_fig_out / "fig_s2_fusion_comparison.pdf").stat().st_size > 1000
 

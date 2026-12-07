@@ -38,8 +38,8 @@ Both scripts default `--results-dir` to `$RESULTS_DIR` (if set) or `./results`, 
 | `exp1_zeroshot/test_frozen` | `fig_s1_test_frozen` | `table_s1_test_frozen` |
 | `exp1_content_cf/val_dev` | `fig_s1_content_cf_val` | `table_s1_content_cf_val` |
 | `exp1_content_cf/test_frozen` | `fig_s1_content_cf` | `table_s1_content_cf` |
-| `exp2_fusion/val_cal` | `fig_s2_val_calibration` | `table_s2_val_calibration` |
-| `exp2_fusion/test_frozen` | `fig_s2_fusion_comparison`, `fig_s2_ablations_cf`, `fig_s2_latency` | `table_s2_fusion`, `table_s2_ablations`, `table_s2_latency` |
+| `exp2_fusion/val_cal` (+ `exp1_content_cf/val_dev` Saliency-Only) | `fig_s2_val_calibration` | `table_s2_val_calibration` |
+| `exp2_fusion/test_frozen` (+ `exp1_content_cf/test_frozen` Saliency-Only) | `fig_s2_fusion_comparison`, `fig_s2_ablations_cf`, `fig_s2_latency` | `table_s2_fusion`, `table_s2_ablations`, `table_s2_latency` |
 
 - Figures use the shared style ([`src/vpf/paper.mplstyle`](../src/vpf/paper.mplstyle) and [`src/vpf/plot_utils.py`](../src/vpf/plot_utils.py)) and fail if any visible text is below 6 pt or dual y-axes appear.
 - Tables are written in Markdown (`.md`), CSV (`.csv`), and booktabs LaTeX (`.tex`) via [`src/vpf/latex.py`](../src/vpf/latex.py).

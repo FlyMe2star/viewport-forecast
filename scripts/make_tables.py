@@ -331,7 +331,7 @@ def build_s1_content_cf_table(cf_bundle: RunBundle, outdir: Path, stem: str, tit
         rows.append(
             {
                 "group": f"{ds}__{sp}",
-                "is_candidate": mod != "sal_only_peak1",
+                "is_candidate": True,
                 "dataset": label_dataset(ds),
                 "split": label_split(sp),
                 "model": label_method(mod),
@@ -375,12 +375,16 @@ def build_s1_content_cf_table(cf_bundle: RunBundle, outdir: Path, stem: str, tit
         notes=(
             "Orthodromic error in radians (lower is better); FoV IoU and Tile Hit in [0, 1] (higher is better).",
             "Factual - Cond @5s reports (factual - row) in rad; negative values indicate lower error under factual covariates (with 95% trace-clustered bootstrap CI when cells/*.npz exist).",
-            "Saliency-Only is a reference row excluded from bolding; bold marks best candidate per (dataset, split).",
+            "Bold marks the best value across all listed rows (including Saliency-Only) per (dataset, split) group.",
         ),
     )
 
 
-def build_s2_val_calibration_table(s2_val: RunBundle, outdir: Path) -> list[Path]:
+def build_s2_val_calibration_table(
+    s2_val: RunBundle,
+    outdir: Path,
+    s1_cf_val: RunBundle | None = None,
+) -> list[Path]:
     """Draft validation calibration & Val-Gate summary table for Stage S2."""
     records = sorted(
         s2_val.records,
@@ -393,32 +397,71 @@ def build_s2_val_calibration_table(s2_val: RunBundle, outdir: Path) -> list[Path
         ),
     )
 
+    datasets = sorted(
+        {str(r.get("dataset", "")) for r in records if r.get("dataset")},
+        key=lambda d: order_rank(d, DATASET_ORDER),
+    )
     rows: list[dict[str, Any]] = []
-    for r in records:
-        ds = str(r.get("dataset", ""))
-        mod = str(r.get("base_model", ""))
-        var = str(r.get("variant", ""))
-        rows.append(
-            {
-                "group": ds,
-                "is_candidate": (mod != "static") and (var in ("pooled", "per_dataset")),
-                "dataset": label_dataset(ds),
-                "sal_source": str(r.get("sal_source", "--")),
-                "base_model": label_method(mod),
-                "fusion_method": label_method(str(r.get("fusion_method", ""))),
-                "variant": label_variant(var),
-                "params": _format_params_compact(r.get("params")),
-                "ortho_rad_1s": finite_float(r, "ortho_rad_1s"),
-                "ortho_rad_3s": finite_float(r, "ortho_rad_3s"),
-                "ortho_rad_5s": finite_float(r, "ortho_rad_5s"),
-                "ortho_rad_mean_all": finite_float(r, "ortho_rad_mean_all"),
-                "fov_iou_5s": finite_float(r, "fov_iou_5s"),
-            }
-        )
+    added_sal_only = False
+    for ds in datasets:
+        ds_recs = [r for r in records if str(r.get("dataset", "")) == ds]
+        sal_sources = sorted({str(r.get("sal_source", "gt_sal")) for r in ds_recs if r.get("sal_source")}) or ["gt_sal"]
+        for r in ds_recs:
+            mod = str(r.get("base_model", ""))
+            var = str(r.get("variant", ""))
+            rows.append(
+                {
+                    "group": ds,
+                    "is_candidate": var in ("pooled", "per_dataset", "static_plus_sal_pooled", "static_plus_sal_per_dataset"),
+                    "dataset": label_dataset(ds),
+                    "sal_source": str(r.get("sal_source", "--")),
+                    "base_model": label_method(mod),
+                    "fusion_method": label_method(str(r.get("fusion_method", ""))),
+                    "variant": label_variant(var),
+                    "params": _format_params_compact(r.get("params")),
+                    "ortho_rad_1s": finite_float(r, "ortho_rad_1s"),
+                    "ortho_rad_3s": finite_float(r, "ortho_rad_3s"),
+                    "ortho_rad_5s": finite_float(r, "ortho_rad_5s"),
+                    "ortho_rad_mean_all": finite_float(r, "ortho_rad_mean_all"),
+                    "fov_iou_5s": finite_float(r, "fov_iou_5s"),
+                }
+            )
+        if s1_cf_val is not None:
+            for sal_src in sal_sources:
+                sal_matches = [
+                    r
+                    for r in s1_cf_val.records
+                    if r.get("dataset") == ds
+                    and r.get("split") == "val"
+                    and r.get("model") == "sal_only_peak1"
+                    and r.get("condition") == "factual"
+                    and r.get("sal_source", "gt_sal") == sal_src
+                ]
+                if not sal_matches:
+                    continue
+                sr = sal_matches[0]
+                added_sal_only = True
+                rows.append(
+                    {
+                        "group": ds,
+                        "is_candidate": True,
+                        "dataset": label_dataset(ds),
+                        "sal_source": sal_src,
+                        "base_model": "--",
+                        "fusion_method": "--",
+                        "variant": label_method("sal_only_peak1"),
+                        "params": "--",
+                        "ortho_rad_1s": finite_float(sr, "ortho_rad_1s"),
+                        "ortho_rad_3s": finite_float(sr, "ortho_rad_3s"),
+                        "ortho_rad_5s": finite_float(sr, "ortho_rad_5s"),
+                        "ortho_rad_mean_all": finite_float(sr, "ortho_rad_mean_all"),
+                        "fov_iou_5s": finite_float(sr, "fov_iou_5s"),
+                    }
+                )
 
     notes = [
         "Orthodromic error in radians (lower is better); FoV IoU in [0, 1] (higher is better).",
-        "Bold marks the best calibrated sweep row (pooled / per_dataset) per dataset.",
+        "Bold marks the best value across calibrated sweep rows and baselines (Static + Sal, Saliency-Only) per dataset.",
     ]
     if s2_val.frozen_spec:
         fs = s2_val.frozen_spec
@@ -440,11 +483,14 @@ def build_s2_val_calibration_table(s2_val: RunBundle, outdir: Path) -> list[Path
         {"key": "ortho_rad_mean_all", "header": "Mean", "align": "r", "fmt": ".4f", "mode": "min"},
         {"key": "fov_iou_5s", "header": "FoV 5s", "align": "r", "fmt": ".4f", "mode": "max"},
     ]
+    src = f"exp2_fusion/{s2_val.path.name}" + (
+        f" + exp1_content_cf/{s1_cf_val.path.name}" if added_sal_only and s1_cf_val is not None else ""
+    )
     return write_table_bundle(
         outdir,
         "table_s2_val_calibration",
         title="Stage S2 Validation Calibration & Selection",
-        source_note=f"exp2_fusion/{s2_val.path.name}",
+        source_note=src,
         columns=columns,
         rows=rows,
         group_key="group",
@@ -458,8 +504,9 @@ def build_s2_fusion_table(
     s1_test: RunBundle | None,
     s0: RunBundle | None,
     outdir: Path,
+    s1_cf_test: RunBundle | None = None,
 ) -> list[Path]:
-    """Main test comparison table: S0 static, S1 zero-shot, S2 static_plus_sal, and S2 fusion."""
+    """Main test comparison table: S0 static, S1 zero-shot, S2 fusion, Saliency-Only, and Static + Sal."""
     target_recs = [
         r
         for r in s2_test.records
@@ -474,8 +521,10 @@ def build_s2_fusion_table(
         key=lambda x: (order_rank(x[0], DATASET_ORDER), order_rank(x[1], SPLIT_ORDER)),
     )
     s1_by_key = s1_test.by_key() if s1_test is not None else {}
+    multi_sal = len({str(r.get("sal_source", "")) for r in target_recs if r.get("sal_source")}) > 1
 
     rows: list[dict[str, Any]] = []
+    added_sal_only = False
     for ds, sp in ds_sps:
         s0_static_rec = None
         if s0 is not None:
@@ -485,7 +534,7 @@ def build_s2_fusion_table(
                 rows.append(
                     {
                         "group": f"{ds}__{sp}",
-                        "is_candidate": False,
+                        "is_candidate": True,
                         "dataset": label_dataset(ds),
                         "split": label_split(sp),
                         "base_model": "--",
@@ -540,7 +589,11 @@ def build_s2_fusion_table(
                     }
                 )
 
-        for r in sub_s2:
+        # Emit S2 fusion rows first, then non-TSFM content controls (Saliency-Only, Static + Sal).
+        fusion_recs = [r for r in sub_s2 if r.get("variant") != "static_plus_sal"]
+        static_sal_recs = [r for r in sub_s2 if r.get("variant") == "static_plus_sal"]
+
+        for r in fusion_recs:
             pk = r.get("s1_parent_key")
             r1 = s1_by_key.get(pk) if (s1_test is not None and isinstance(pk, str)) else None
             d_s1 = (
@@ -553,11 +606,7 @@ def build_s2_fusion_table(
                 if s0 is not None and s0_static_rec is not None
                 else "--"
             )
-            meth_str = (
-                "Static + Sal"
-                if r.get("variant") == "static_plus_sal"
-                else f"{label_method(str(r.get('fusion_method', '')))} ({r.get('sal_source', '')})"
-            )
+            meth_str = f"{label_method(str(r.get('fusion_method', '')))} ({r.get('sal_source', '')})"
             rows.append(
                 {
                     "group": f"{ds}__{sp}",
@@ -573,6 +622,73 @@ def build_s2_fusion_table(
                     "fov_iou_5s": finite_float(r, "fov_iou_5s"),
                     "tile_hit_5s": finite_float(r, "tile_hit_5s"),
                     "delta_vs_s1_5s": d_s1,
+                    "delta_vs_s0_5s": d_s0,
+                }
+            )
+
+        if s1_cf_test is not None:
+            sal_sources = sorted({str(r.get("sal_source", "gt_sal")) for r in sub_s2 if r.get("sal_source")}) or ["gt_sal"]
+            for sal_src in sal_sources:
+                sal_matches = [
+                    r
+                    for r in s1_cf_test.records
+                    if r.get("dataset") == ds
+                    and r.get("split") == sp
+                    and r.get("model") == "sal_only_peak1"
+                    and r.get("condition") == "factual"
+                    and r.get("sal_source", "gt_sal") == sal_src
+                ]
+                if not sal_matches:
+                    continue
+                sr = sal_matches[0]
+                added_sal_only = True
+                d_s0 = (
+                    format_delta(compute_paired_delta(s1_cf_test, sr, s0, s0_static_rec, metric_field="ortho_rad_5s", horizon_idx=24))
+                    if s0 is not None and s0_static_rec is not None
+                    else "--"
+                )
+                sal_lbl = f"{label_method('sal_only_peak1')} ({sal_src})" if multi_sal else label_method("sal_only_peak1")
+                rows.append(
+                    {
+                        "group": f"{ds}__{sp}",
+                        "is_candidate": True,
+                        "dataset": label_dataset(ds),
+                        "split": label_split(sp),
+                        "base_model": "--",
+                        "method": sal_lbl,
+                        "ortho_rad_1s": finite_float(sr, "ortho_rad_1s"),
+                        "ortho_rad_3s": finite_float(sr, "ortho_rad_3s"),
+                        "ortho_rad_5s": finite_float(sr, "ortho_rad_5s"),
+                        "ortho_rad_mean_all": finite_float(sr, "ortho_rad_mean_all"),
+                        "fov_iou_5s": finite_float(sr, "fov_iou_5s"),
+                        "tile_hit_5s": finite_float(sr, "tile_hit_5s"),
+                        "delta_vs_s1_5s": "--",
+                        "delta_vs_s0_5s": d_s0,
+                    }
+                )
+
+        for r in static_sal_recs:
+            d_s0 = (
+                format_delta(compute_paired_delta(s2_test, r, s0, s0_static_rec, metric_field="ortho_rad_5s", horizon_idx=24))
+                if s0 is not None and s0_static_rec is not None
+                else "--"
+            )
+            ss_lbl = f"Static + Sal ({r.get('sal_source', '')})" if multi_sal else "Static + Sal"
+            rows.append(
+                {
+                    "group": f"{ds}__{sp}",
+                    "is_candidate": True,
+                    "dataset": label_dataset(ds),
+                    "split": label_split(sp),
+                    "base_model": label_method(str(r.get("base_model", ""))),
+                    "method": ss_lbl,
+                    "ortho_rad_1s": finite_float(r, "ortho_rad_1s"),
+                    "ortho_rad_3s": finite_float(r, "ortho_rad_3s"),
+                    "ortho_rad_5s": finite_float(r, "ortho_rad_5s"),
+                    "ortho_rad_mean_all": finite_float(r, "ortho_rad_mean_all"),
+                    "fov_iou_5s": finite_float(r, "fov_iou_5s"),
+                    "tile_hit_5s": finite_float(r, "tile_hit_5s"),
+                    "delta_vs_s1_5s": "--",
                     "delta_vs_s0_5s": d_s0,
                 }
             )
@@ -594,6 +710,8 @@ def build_s2_fusion_table(
     srcs = [f"exp2_fusion/{s2_test.path.name}"]
     if s1_test is not None:
         srcs.append(f"exp1_zeroshot/{s1_test.path.name}")
+    if added_sal_only and s1_cf_test is not None:
+        srcs.append(f"exp1_content_cf/{s1_cf_test.path.name}")
     if s0 is not None:
         srcs.append(f"exp0_baselines/{s0.path.name}")
     return write_table_bundle(
@@ -608,7 +726,7 @@ def build_s2_fusion_table(
         notes=(
             "Orthodromic error in radians (lower is better); FoV IoU and Tile Hit in [0, 1] (higher is better).",
             "Delta columns report (row - reference) at 5s (with 95% trace-clustered bootstrap CI when cells/*.npz exist); negative indicates error reduction.",
-            "S0 Static is shown as a reference row; bold marks best candidate per (dataset, split) group.",
+            "Bold marks the best value across all listed baselines and fusion methods (including S0 Static, S1 Zero-Shot, Saliency-Only, Static + Sal, and S2 Fusion) per (dataset, split) group.",
         ),
     )
 
@@ -843,9 +961,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
     if runs["s2_val"] is not None:
-        written.extend(build_s2_val_calibration_table(runs["s2_val"], outdir))
+        written.extend(build_s2_val_calibration_table(runs["s2_val"], outdir, s1_cf_val=runs["s1_cf_val"]))
     if runs["s2_test"] is not None:
-        written.extend(build_s2_fusion_table(runs["s2_test"], runs["s1_test"], runs["s0"], outdir))
+        written.extend(build_s2_fusion_table(runs["s2_test"], runs["s1_test"], runs["s0"], outdir, s1_cf_test=runs["s1_cf_test"]))
         written.extend(build_s2_ablations_table(runs["s2_test"], outdir))
         written.extend(build_s2_latency_table(runs["s2_test"], outdir))
 
