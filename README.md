@@ -20,7 +20,7 @@ docs/           Protocols and data notes
 - Results go to `$RESULTS_DIR/<exp>/<run>/` (default `./results`): `config.json` (config, git commit, environment),
   `metrics.jsonl` (one line per finished sub-task), `cells/*.npz`, `log.txt`, `done.marker`.
 - Every experiment script supports `--quick`, `--resume`, `--run-name` and `--summary-only`.
-- Stage S0/S1/S2 protocol details and asset provenance are documented in [docs/protocol_s0.md](docs/protocol_s0.md), [docs/protocol_s1.md](docs/protocol_s1.md), [docs/protocol_s2.md](docs/protocol_s2.md), and [docs/data_licenses.md](docs/data_licenses.md).
+- Stage S0/S1/S2 protocol details and asset provenance are documented in [docs/protocol_s0.md](docs/protocol_s0.md), [docs/protocol_s1.md](docs/protocol_s1.md), [docs/protocol_s2.md](docs/protocol_s2.md), [docs/protocol_b2_baselines.md](docs/protocol_b2_baselines.md), and [docs/data_licenses.md](docs/data_licenses.md).
 - Saliency maps (`GT_Sal`) are built and cached under `$VPF_DATA_DIR/<dataset>/saliency/` via `scripts/prepare_saliency.py`.
 - Figures and tables are generated only from result files by `scripts/make_figures.py` and `scripts/make_tables.py`.
 
@@ -41,4 +41,5 @@ python scripts/exp0_baselines.py --quick --run-name local_quick
 python scripts/exp1_zeroshot.py --quick --models mock_static --run-name local_quick
 python scripts/exp1_content_cf.py --quick --models mock_cov,sal_only_peak1 --run-name local_quick
 python scripts/exp2_fusion.py --mode val_cal --quick --models mock_static --coord xyz_renorm --m-history 5 --s1-zeroshot-dir results/exp1_zeroshot/local_quick --run-name local_quick
+python scripts/exp_b2_baselines.py --mode val_cal --quick --family cpu --s1-zeroshot-dir results/exp1_zeroshot/local_quick --run-name local_quick
 ```
