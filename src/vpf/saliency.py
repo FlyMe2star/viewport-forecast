@@ -341,9 +341,19 @@ def load_saliency_map(
     if signal == "cb_sal":
         cb_path = sal_dir / f"{video_id}.npz"
         if not cb_path.is_file():
-            raise FileNotFoundError(f"CB_Sal cache missing: {cb_path}")
+            raise FileNotFoundError(
+                f"CB_Sal cache missing: {cb_path}. "
+                f"Run `python scripts/prepare_saliency.py --dataset {dataset} --signal cb_sal --stimuli <path>` first."
+            )
         with np.load(cb_path) as d:
-            return np.maximum(np.asarray(d["sal_map"], dtype=np.float64), 0.0)
+            if "sal_map" not in d:
+                raise KeyError(f"CB_Sal cache {cb_path} missing required key 'sal_map'")
+            sal = np.maximum(np.asarray(d["sal_map"], dtype=np.float64), 0.0)
+            if sal.ndim != 2 or sal.shape[1] != q_arr.shape[0]:
+                raise ValueError(
+                    f"CB_Sal cache {cb_path} has shape {sal.shape}, expected (T, {q_arr.shape[0]})"
+                )
+            return sal
 
     if user_id is not None:
         explicit_path = sal_dir / f"{video_id}__{user_id}.npz"
@@ -724,3 +734,14 @@ def probe_cb_sal_sources(dataset: str, timeout_sec: float = 10.0) -> dict[str, A
         "status": "deferred_to_S2",
         "checks": checks,
     }
+
+
+from vpf.cb_sal import (  # noqa: E402, F401
+    CB_SAL_CITATIONS,
+    CB_SAL_DEFAULT_METHOD,
+    CB_SAL_METHODS,
+    build_and_cache_cb_sal,
+    compute_cb_saliency_2d,
+    compute_cb_saliency_sphere,
+    save_cb_saliency_map,
+)
