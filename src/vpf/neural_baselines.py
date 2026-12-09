@@ -697,6 +697,14 @@ def train_and_evaluate_neural_baseline(
     use_amp: bool | None = None,
     latency_probe: bool = True,
     horizon: int = DEFAULT_PROTOCOL.HORIZON_STEPS,
+    lr: float | None = None,
+    weight_decay: float | None = None,
+    grad_clip: float | None = None,
+    optimizer_name: str | None = None,
+    scheduler_patience: int | None = None,
+    scheduler_factor: float | None = None,
+    scheduler_min_lr: float | None = None,
+    num_workers: int = 0,
 ) -> dict[str, Any]:
     """Train `pos_lstm`, `pos_transformer`, or `track_pytorch` with val-only early stopping."""
     import torch
@@ -718,6 +726,10 @@ def train_and_evaluate_neural_baseline(
     if epochs_max < 1:
         raise ValueError(f"max_epochs must be >= 1, got {epochs_max}")
 
+    nw = int(num_workers)
+    if nw < 0:
+        raise ValueError(f"num_workers must be >= 0, got {nw}")
+
     if use_amp is None:
         amp_active = bool(model_name == "track_pytorch" and dev.type == "cuda")
     else:
@@ -725,21 +737,37 @@ def train_and_evaluate_neural_baseline(
     amp_dtype = torch.bfloat16 if (amp_active and torch.cuda.is_bf16_supported()) else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_active and amp_dtype == torch.float16))
 
-    if model_name == "track_pytorch":
-        lr = TRACK_LR
-        wd = TRACK_WEIGHT_DECAY
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="min", factor=TRACK_LR_FACTOR, patience=TRACK_LR_PATIENCE, min_lr=TRACK_LR_MIN
+    is_track = model_name == "track_pytorch"
+    eff_lr = float((TRACK_LR if is_track else POS_ONLY_LR) if lr is None else lr)
+    eff_wd = float((TRACK_WEIGHT_DECAY if is_track else POS_ONLY_WEIGHT_DECAY) if weight_decay is None else weight_decay)
+    eff_grad_clip = float(NEURAL_GRAD_CLIP if grad_clip is None else grad_clip)
+    if eff_grad_clip <= 0.0:
+        raise ValueError(f"grad_clip must be > 0, got {eff_grad_clip}")
+
+    eff_opt = ("adam" if is_track else "adamw") if optimizer_name is None else str(optimizer_name).strip().lower()
+    if eff_opt == "adam":
+        optimizer: Any = torch.optim.Adam(model.parameters(), lr=eff_lr, weight_decay=eff_wd)
+    elif eff_opt == "adamw":
+        optimizer = torch.optim.AdamW(model.parameters(), lr=eff_lr, weight_decay=eff_wd)
+    else:
+        raise ValueError(f"Unknown optimizer_name {optimizer_name!r}; expected 'adam' or 'adamw'")
+
+    if is_track:
+        eff_sched_factor = float(TRACK_LR_FACTOR if scheduler_factor is None else scheduler_factor)
+        eff_sched_patience = int(TRACK_LR_PATIENCE if scheduler_patience is None else scheduler_patience)
+        eff_sched_min_lr = float(TRACK_LR_MIN if scheduler_min_lr is None else scheduler_min_lr)
+        scheduler: Any = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min", factor=eff_sched_factor, patience=eff_sched_patience, min_lr=eff_sched_min_lr
         )
     else:
-        lr = POS_ONLY_LR
-        wd = POS_ONLY_WEIGHT_DECAY
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
+        eff_sched_factor = None
+        eff_sched_patience = None
+        eff_sched_min_lr = float(POS_ONLY_ETA_MIN if scheduler_min_lr is None else scheduler_min_lr)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=epochs_max, eta_min=POS_ONLY_ETA_MIN
+            optimizer, T_max=epochs_max, eta_min=eff_sched_min_lr
         )
 
+    use_persistent = bool(nw > 0 and dev.type == "cuda")
     dl_gen = torch.Generator()
     dl_gen.manual_seed(seed)
     train_loader = DataLoader(
@@ -747,8 +775,9 @@ def train_and_evaluate_neural_baseline(
         batch_size=int(batch_size),
         shuffle=True,
         drop_last=False,
-        num_workers=0,
+        num_workers=nw,
         pin_memory=(dev.type == "cuda"),
+        persistent_workers=use_persistent,
         generator=dl_gen,
     )
     val_loader = DataLoader(
@@ -756,8 +785,9 @@ def train_and_evaluate_neural_baseline(
         batch_size=int(batch_size),
         shuffle=False,
         drop_last=False,
-        num_workers=0,
+        num_workers=nw,
         pin_memory=(dev.type == "cuda"),
+        persistent_workers=use_persistent,
     )
 
     val_p_t = normalize_xyz(val_hist_xyz[:, -1, :])
@@ -789,12 +819,12 @@ def train_and_evaluate_neural_baseline(
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), NEURAL_GRAD_CLIP)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), eff_grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), NEURAL_GRAD_CLIP)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), eff_grad_clip)
                 optimizer.step()
 
             bs = int(gt_b.shape[0])
@@ -887,8 +917,14 @@ def train_and_evaluate_neural_baseline(
         best_val_ortho_5s=best_val_5s,
         seed=seed,
         extra_config={
-            "lr": lr,
-            "weight_decay": wd,
+            "optimizer_name": eff_opt,
+            "lr": eff_lr,
+            "weight_decay": eff_wd,
+            "grad_clip": eff_grad_clip,
+            "scheduler_factor": eff_sched_factor,
+            "scheduler_patience": eff_sched_patience,
+            "scheduler_min_lr": eff_sched_min_lr,
+            "num_workers": nw,
             "batch_size": int(batch_size),
             "max_epochs": epochs_max,
             "patience": int(patience),
@@ -919,6 +955,14 @@ def train_and_evaluate_neural_baseline(
         "sal_source": sal_source,
         "m_history": int(m_history),
         "n_params": n_params,
+        "optimizer_name": eff_opt,
+        "lr": eff_lr,
+        "weight_decay": eff_wd,
+        "grad_clip": eff_grad_clip,
+        "scheduler_factor": eff_sched_factor,
+        "scheduler_patience": eff_sched_patience,
+        "scheduler_min_lr": eff_sched_min_lr,
+        "num_workers": nw,
         "train_sec": round(train_sec, 4),
         "infer_sec": round(infer_sec, 6),
         "best_epoch": int(best_epoch),
@@ -949,9 +993,14 @@ def evaluate_neural_checkpoint(
     batch_size: int = NEURAL_BATCH_SIZE,
     device: str = "auto",
     latency_probe: bool = True,
+    num_workers: int = 0,
 ) -> dict[str, Any]:
     """Evaluate a frozen neural checkpoint once on a target dataset split."""
     from torch.utils.data import DataLoader
+
+    nw = int(num_workers)
+    if nw < 0:
+        raise ValueError(f"num_workers must be >= 0, got {nw}")
 
     model, meta, dev, gpu_name = load_neural_checkpoint(
         checkpoint_path, expected_sha256=expected_sha256, device=device
@@ -962,7 +1011,7 @@ def evaluate_neural_checkpoint(
         batch_size=int(batch_size),
         shuffle=False,
         drop_last=False,
-        num_workers=0,
+        num_workers=nw,
         pin_memory=(dev.type == "cuda"),
     )
     p_t = normalize_xyz(eval_hist_xyz[:, -1, :])
