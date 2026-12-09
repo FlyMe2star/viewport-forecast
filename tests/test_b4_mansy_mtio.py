@@ -523,3 +523,319 @@ def test_exp_b4_mansy_mtio_cli_end_to_end_and_resume(tmp_path: Path):
         text=True,
     )
     assert "Stop Check (xu_pami18/test)" in sum_res.stdout
+
+
+def test_mansy_epoch_resume_matches_uninterrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import torch
+
+    import vpf.mansy_mtio as mm
+
+    rng = np.random.default_rng(23)
+    tr_hist = normalize_xyz(rng.normal(size=(10, 6, 3)))
+    tr_gt = np.broadcast_to(tr_hist[:, -1:, :], (10, 25, 3)).copy()
+    va_hist = normalize_xyz(rng.normal(size=(4, 6, 3)))
+    va_gt = np.broadcast_to(va_hist[:, -1:, :], (4, 25, 3)).copy()
+
+    tr_ds = mm.MansyDataset(tr_hist, tr_gt)
+    va_ds = mm.MansyDataset(va_hist, va_gt)
+
+    ckpt_full = tmp_path / "full.pt"
+    resume_full = mm.mansy_resume_state_path(ckpt_full)
+    res_full = mm.train_and_evaluate_mansy(
+        dataset_name="synth",
+        m_history=5,
+        d_model=128,
+        lr=1e-4,
+        train_ds=tr_ds,
+        val_ds=va_ds,
+        val_hist_xyz=va_hist,
+        val_gt_xyz=va_gt,
+        checkpoint_path=ckpt_full,
+        max_epochs=4,
+        patience=10,
+        batch_size=4,
+        seed=42,
+        device="cpu",
+        latency_probe=False,
+        resume_state_path=resume_full,
+        resume=False,
+    )
+    state_full = mm.load_mansy_resume_state(resume_full)
+    assert state_full["epoch"] == 4
+    full_opt_steps = [
+        int(v["step"].item())
+        for v in state_full["optimizer_state_dict"]["state"].values()
+        if "step" in v
+    ]
+    assert full_opt_steps and all(s == 12 for s in full_opt_steps)
+
+    # Interrupted run: simulate disconnect right after epoch 2 resume save.
+    ckpt_res = tmp_path / "resumed.pt"
+    resume_res = mm.mansy_resume_state_path(ckpt_res)
+    orig_save = mm.save_mansy_resume_state
+
+    def _save_and_abort(path: Path, **kwargs):
+        orig_save(path, **kwargs)
+        if int(kwargs["epoch"]) == 2:
+            raise RuntimeError("simulated disconnect after epoch 2")
+
+    monkeypatch.setattr(mm, "save_mansy_resume_state", _save_and_abort)
+    with pytest.raises(RuntimeError, match="simulated disconnect after epoch 2"):
+        mm.train_and_evaluate_mansy(
+            dataset_name="synth",
+            m_history=5,
+            d_model=128,
+            lr=1e-4,
+            train_ds=tr_ds,
+            val_ds=va_ds,
+            val_hist_xyz=va_hist,
+            val_gt_xyz=va_gt,
+            checkpoint_path=ckpt_res,
+            max_epochs=4,
+            patience=10,
+            batch_size=4,
+            seed=42,
+            device="cpu",
+            latency_probe=False,
+            resume_state_path=resume_res,
+            resume=False,
+        )
+
+    assert not ckpt_res.exists()
+    assert resume_res.is_file()
+    mid_state = mm.load_mansy_resume_state(resume_res)
+    assert mid_state["epoch"] == 2
+    assert len(mid_state["history"]) == 2
+    assert mid_state["history"] == res_full["history"][:2]
+    assert mid_state["scheduler_state_dict"]["last_epoch"] == 2
+    assert mid_state["best_state_dict"] is not None
+    mid_opt_steps = [
+        int(v["step"].item())
+        for v in mid_state["optimizer_state_dict"]["state"].values()
+        if "step" in v
+    ]
+    assert mid_opt_steps and all(s == 6 for s in mid_opt_steps)
+    for rng_key in ("rng_python", "rng_numpy", "rng_torch_cpu", "rng_dl_gen", "rng_model"):
+        assert rng_key in mid_state
+
+    # Metadata mismatch must fail loudly rather than silently resuming wrong config.
+    monkeypatch.setattr(mm, "save_mansy_resume_state", orig_save)
+    with pytest.raises(RuntimeError, match="metadata mismatch"):
+        mm.train_and_evaluate_mansy(
+            dataset_name="synth",
+            m_history=5,
+            d_model=128,
+            lr=3e-4,
+            train_ds=tr_ds,
+            val_ds=va_ds,
+            val_hist_xyz=va_hist,
+            val_gt_xyz=va_gt,
+            checkpoint_path=ckpt_res,
+            max_epochs=4,
+            patience=10,
+            batch_size=4,
+            seed=42,
+            device="cpu",
+            latency_probe=False,
+            resume_state_path=resume_res,
+            resume=True,
+        )
+
+    # Resume from epoch 3 through 4 and verify exact equivalence with uninterrupted run.
+    resumed_epochs: list[int] = []
+
+    def _spy_save(path: Path, **kwargs):
+        resumed_epochs.append(int(kwargs["epoch"]))
+        orig_save(path, **kwargs)
+
+    monkeypatch.setattr(mm, "save_mansy_resume_state", _spy_save)
+    res_resumed = mm.train_and_evaluate_mansy(
+        dataset_name="synth",
+        m_history=5,
+        d_model=128,
+        lr=1e-4,
+        train_ds=tr_ds,
+        val_ds=va_ds,
+        val_hist_xyz=va_hist,
+        val_gt_xyz=va_gt,
+        checkpoint_path=ckpt_res,
+        max_epochs=4,
+        patience=10,
+        batch_size=4,
+        seed=42,
+        device="cpu",
+        latency_probe=False,
+        resume_state_path=resume_res,
+        resume=True,
+    )
+
+    assert resumed_epochs == [3, 4]
+    assert res_resumed["history"] == res_full["history"]
+    assert res_resumed["best_epoch"] == res_full["best_epoch"]
+    assert res_resumed["best_val_loss"] == res_full["best_val_loss"]
+    assert res_resumed["val_ortho_rad_mean_all"] == res_full["val_ortho_rad_mean_all"]
+    assert res_resumed["val_ortho_rad_5s"] == res_full["val_ortho_rad_5s"]
+    assert np.array_equal(res_resumed["val_pred_xyz_64"], res_full["val_pred_xyz_64"])
+
+    sd_full = torch.load(ckpt_full, map_location="cpu", weights_only=True)["model_state_dict"]
+    sd_res = torch.load(ckpt_res, map_location="cpu", weights_only=True)["model_state_dict"]
+    for k in sd_full:
+        assert torch.equal(sd_full[k], sd_res[k])
+
+    end_state = mm.load_mansy_resume_state(resume_res)
+    end_opt_steps = [
+        int(v["step"].item())
+        for v in end_state["optimizer_state_dict"]["state"].values()
+        if "step" in v
+    ]
+    assert end_opt_steps == full_opt_steps
+
+    # Resuming an already-finished epoch-4 state runs zero extra epochs and reproduces checkpoint.
+    resumed_epochs.clear()
+    ckpt_fin = tmp_path / "finalized.pt"
+    res_fin = mm.train_and_evaluate_mansy(
+        dataset_name="synth",
+        m_history=5,
+        d_model=128,
+        lr=1e-4,
+        train_ds=tr_ds,
+        val_ds=va_ds,
+        val_hist_xyz=va_hist,
+        val_gt_xyz=va_gt,
+        checkpoint_path=ckpt_fin,
+        max_epochs=4,
+        patience=10,
+        batch_size=4,
+        seed=42,
+        device="cpu",
+        latency_probe=False,
+        resume_state_path=resume_res,
+        resume=True,
+    )
+    assert resumed_epochs == []
+    assert res_fin["history"] == res_full["history"]
+    assert res_fin["best_epoch"] == res_full["best_epoch"]
+    assert np.array_equal(res_fin["val_pred_xyz_64"], res_full["val_pred_xyz_64"])
+
+
+def test_exp_b4_mansy_mtio_cli_mid_trial_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import vpf.mansy_mtio as mm
+    from vpf.data import load_split_windows_with_indices, select_quick_subset
+    from vpf.protocol import DEFAULT_PROTOCOL
+
+    data_dir = tmp_path / "data"
+    results_dir = tmp_path / "results"
+    targets = [
+        np.array([0.0, 1.0, 0.2]),
+        np.array([0.0, -1.0, 0.2]),
+        np.array([0.0, 0.2, 1.0]),
+        np.array([0.0, -0.2, -1.0]),
+        np.array([-1.0, 0.3, 0.2]),
+    ]
+    xu_videos = ("KingKong", "SpaceWar", "A380", "Bicycle", "Lion")
+    xu_users = [f"viewer_{i:02d}" for i in range(6)]
+    for v_idx, v in enumerate(xu_videos):
+        tgt = targets[v_idx % len(targets)]
+        for u_idx, u in enumerate(xu_users):
+            _write_trace(
+                data_dir / "xu_pami18" / "sampled" / v / u,
+                _attractor_xyz(62, tgt, jitter=0.02 * ((u_idx % 3) - 1)),
+            )
+
+    env = dict(os.environ, VPF_DATA_DIR=str(data_dir), RESULTS_DIR=str(results_dir))
+    subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "prepare_datasets.py"), "--dataset", "xu_pami18", "--source", "local"],
+        env=env,
+        cwd=REPO_ROOT,
+        check=True,
+    )
+
+    script = str(REPO_ROOT / "scripts" / "exp_b4_mansy_mtio.py")
+    common_args = [
+        sys.executable,
+        script,
+        "--mode",
+        "val_cal",
+        "--datasets",
+        "xu_pami18",
+        "--quick",
+        "--max-epochs",
+        "2",
+        "--batch-size",
+        "16",
+        "--device",
+        "cpu",
+        "--no-latency-probe",
+    ]
+
+    # Reference uninterrupted run.
+    subprocess.run([*common_args, "--run-name", "ref_run"], env=env, cwd=REPO_ROOT, check=True)
+    ref_dir = results_dir / "exp_b4_mansy_mtio" / "ref_run"
+    ref_grid = {
+        r["config_id"]: r
+        for r in (json.loads(l) for l in (ref_dir / "grid_results.jsonl").read_text(encoding="utf-8").splitlines() if l.strip())
+    }
+
+    # Prepare an interrupted run dir containing only epoch-1 resume state for M01.
+    mid_dir = results_dir / "exp_b4_mansy_mtio" / "mid_run"
+    trial_ckpt = mid_dir / "checkpoints" / "grid" / "xu_pami18__M01__mansy_mtio__none.pt"
+    trial_resume = mm.mansy_resume_state_path(trial_ckpt)
+
+    tr_entries = select_quick_subset(load_split("xu_pami18", "train", root=data_dir), max_videos=2, max_users=5)
+    va_entries = select_quick_subset(load_split("xu_pami18", "val", root=data_dir), max_videos=2, max_users=5)
+    hist_tr, gt_tr, _, _, _ = load_split_windows_with_indices(
+        "xu_pami18", tr_entries, m_history=5, horizon=DEFAULT_PROTOCOL.HORIZON_STEPS, root=data_dir, cfg=DEFAULT_PROTOCOL
+    )
+    hist_va, gt_va, _, _, _ = load_split_windows_with_indices(
+        "xu_pami18", va_entries, m_history=5, horizon=DEFAULT_PROTOCOL.HORIZON_STEPS, root=data_dir, cfg=DEFAULT_PROTOCOL
+    )
+
+    orig_save = mm.save_mansy_resume_state
+
+    def _abort_ep1(path: Path, **kwargs):
+        orig_save(path, **kwargs)
+        if int(kwargs["epoch"]) == 1:
+            raise RuntimeError("simulated disconnect after epoch 1")
+
+    monkeypatch.setattr(mm, "save_mansy_resume_state", _abort_ep1)
+    with pytest.raises(RuntimeError, match="simulated disconnect after epoch 1"):
+        mm.train_and_evaluate_mansy(
+            dataset_name="xu_pami18",
+            m_history=5,
+            d_model=128,
+            lr=1e-4,
+            train_ds=mm.MansyDataset(hist_tr, gt_tr),
+            val_ds=mm.MansyDataset(hist_va, gt_va),
+            val_hist_xyz=hist_va,
+            val_gt_xyz=gt_va,
+            checkpoint_path=trial_ckpt,
+            max_epochs=2,
+            patience=mm.MANSY_PATIENCE,
+            batch_size=16,
+            seed=DEFAULT_PROTOCOL.RANDOM_SEED,
+            device="cpu",
+            latency_probe=False,
+            resume_state_path=trial_resume,
+            resume=False,
+        )
+    monkeypatch.setattr(mm, "save_mansy_resume_state", orig_save)
+    assert trial_resume.is_file()
+    assert not trial_ckpt.exists()
+
+    # Resume via CLI and verify M01 continues from epoch 2 and matches uninterrupted reference.
+    subprocess.run([*common_args, "--resume", "--run-name", "mid_run"], env=env, cwd=REPO_ROOT, check=True)
+    log_txt = (mid_dir / "log.txt").read_text(encoding="utf-8")
+    assert "Resuming xu_pami18/mansy_mtio" in log_txt
+    assert "after epoch 1/2" in log_txt
+    assert not trial_resume.exists()
+
+    mid_grid = {
+        r["config_id"]: r
+        for r in (json.loads(l) for l in (mid_dir / "grid_results.jsonl").read_text(encoding="utf-8").splitlines() if l.strip())
+    }
+    assert set(mid_grid.keys()) == {"M01", "M05"}
+    assert mid_grid["M01"]["history"] == ref_grid["M01"]["history"]
+    assert mid_grid["M01"]["best_epoch"] == ref_grid["M01"]["best_epoch"]
+    assert mid_grid["M01"]["val_ortho_rad_mean_all"] == ref_grid["M01"]["val_ortho_rad_mean_all"]
+    assert mid_grid["M01"]["val_ortho_rad_5s"] == ref_grid["M01"]["val_ortho_rad_5s"]
+    assert mid_grid["M01"]["checkpoint_sha256"] == ref_grid["M01"]["checkpoint_sha256"]

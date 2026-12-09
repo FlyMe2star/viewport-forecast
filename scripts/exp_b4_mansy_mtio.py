@@ -362,6 +362,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=MANSY_BATCH_SIZE, help="Batch size (default: 512).")
     parser.add_argument("--max-epochs", type=int, default=None, help="Override max epochs (default: 50, or 2 with --quick).")
     parser.add_argument("--patience", type=int, default=MANSY_PATIENCE, help="Early-stopping patience (default: 10).")
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=1,
+        help="Save epoch-level resume state every N epochs during val_cal (default: 1).",
+    )
     parser.add_argument("--seed", type=int, default=DEFAULT_PROTOCOL.RANDOM_SEED)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (default: 2 on CUDA, 0 on CPU).")
@@ -605,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
                 d_model = int(cfg_spec["d_model"])
                 lr = float(cfg_spec["lr"])
                 trial_ckpt = run.path / "checkpoints" / "grid" / f"{ds}__{cid}__{METHOD_KEY}__{SAL_SOURCE}.pt"
+                trial_resume = mm.mansy_resume_state_path(trial_ckpt)
                 trial_ckpt_rel = str(trial_ckpt.relative_to(run.path))
                 existing_trial = grid_by_key.get((ds, cid))
 
@@ -634,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 tr_ds, va_ds, _, hist_va, gt_va, _, _, _ = _get_mansy_ds(m_hist)
                 log.info(
-                    "Training %s/%s (M=%d, d_model=%d, lr=%g, bs=%d, ep=%d, pat=%d, nw=%d)",
+                    "Training %s/%s (M=%d, d_model=%d, lr=%g, bs=%d, ep=%d, pat=%d, nw=%d, resume_state=%s)",
                     ds,
                     cid,
                     m_hist,
@@ -644,6 +651,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_epochs,
                     patience,
                     eff_num_workers,
+                    trial_resume.relative_to(run.path),
                 )
                 res_t = mm.train_and_evaluate_mansy(
                     dataset_name=ds,
@@ -668,6 +676,9 @@ def main(argv: list[str] | None = None) -> int:
                     latency_probe=False,
                     horizon=cfg.HORIZON_STEPS,
                     num_workers=eff_num_workers,
+                    resume_state_path=trial_resume,
+                    resume=bool(args.resume),
+                    save_every_epochs=int(args.checkpoint_every),
                 )
 
                 trial_row = {
@@ -705,6 +716,8 @@ def main(argv: list[str] | None = None) -> int:
                     "history": res_t["history"],
                 }
                 b4_tf._append_jsonl_row(grid_file, trial_row)
+                if trial_resume.is_file():
+                    trial_resume.unlink()
                 grid_by_key[(ds, cid)] = trial_row
                 ds_trials.append(trial_row)
                 log.info(

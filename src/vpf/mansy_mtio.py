@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import random
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -62,6 +63,7 @@ MANSY_BATCH_SIZE: int = 512
 MANSY_MAX_EPOCHS: int = 50
 MANSY_PATIENCE: int = 10
 MANSY_SEED: int = DEFAULT_PROTOCOL.RANDOM_SEED
+MANSY_RESUME_SCHEMA_VERSION: str = "b4.mansy_mtio.resume.v1"
 
 _LAZY_CLASS_NAMES: tuple[str, ...] = (
     "SinusoidalPositionalEncoding",
@@ -593,6 +595,205 @@ def _predict_mansy_arrays(
     return pred_unit, float(avg_loss), int(n_deg_fb + n_renorm_fb)
 
 
+def mansy_resume_state_path(checkpoint_path: Path) -> Path:
+    """Return the conventional epoch-level resume state path for a trial checkpoint."""
+    return checkpoint_path.parent / "resume" / f"{checkpoint_path.stem}.resume.pt"
+
+
+def _move_tensors_to_cpu(obj: Any) -> Any:
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, dict):
+        return {k: _move_tensors_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_move_tensors_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_move_tensors_to_cpu(v) for v in obj)
+    return obj
+
+
+def _serialize_numpy_rng_state(state: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "bit_generator": str(state[0]),
+        "keys": [int(v) for v in np.asarray(state[1], dtype=np.uint32).tolist()],
+        "pos": int(state[2]),
+        "has_gauss": int(state[3]),
+        "cached_gaussian": float(state[4]),
+    }
+
+
+def _restore_numpy_rng_state(payload: Mapping[str, Any]) -> None:
+    np.random.set_state(
+        (
+            str(payload["bit_generator"]),
+            np.asarray(payload["keys"], dtype=np.uint32),
+            int(payload["pos"]),
+            int(payload["has_gauss"]),
+            float(payload["cached_gaussian"]),
+        )
+    )
+
+
+def _serialize_python_rng_state(state: tuple[Any, ...]) -> list[Any]:
+    return [int(state[0]), [int(v) for v in state[1]], state[2]]
+
+
+def _restore_python_rng_state(payload: Sequence[Any]) -> None:
+    random.setstate((int(payload[0]), tuple(int(v) for v in payload[1]), payload[2]))
+
+
+def save_mansy_resume_state(
+    path: Path,
+    *,
+    epoch: int,
+    model: Any,
+    optimizer: Any,
+    scheduler: Any,
+    scaler: Any,
+    dl_gen: Any,
+    best_epoch: int,
+    best_val_mean_all: float,
+    best_val_5s: float,
+    best_val_1s: float,
+    best_val_loss: float,
+    best_state: Mapping[str, Any] | None,
+    no_improve: int,
+    history: Sequence[Mapping[str, Any]],
+    train_sec_accum: float,
+    meta: Mapping[str, Any],
+) -> None:
+    """Atomically save epoch-level MANSY training state for post-disconnect resume."""
+    import torch
+
+    cuda_rng: list[Any] | None = None
+    if torch.cuda.is_available():
+        try:
+            cuda_rng = [s.detach().cpu().clone() for s in torch.cuda.get_rng_state_all()]
+        except RuntimeError:
+            cuda_rng = None
+
+    payload: dict[str, Any] = {
+        "schema_version": MANSY_RESUME_SCHEMA_VERSION,
+        "epoch": int(epoch),
+        "model_state_dict": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
+        "optimizer_state_dict": _move_tensors_to_cpu(optimizer.state_dict()),
+        "scheduler_state_dict": _move_tensors_to_cpu(scheduler.state_dict()),
+        "scaler_state_dict": _move_tensors_to_cpu(scaler.state_dict()) if scaler is not None else {},
+        "best_epoch": int(best_epoch),
+        "best_val_mean_all": float(best_val_mean_all),
+        "best_val_5s": float(best_val_5s),
+        "best_val_1s": float(best_val_1s),
+        "best_val_loss": float(best_val_loss),
+        "best_state_dict": (
+            None
+            if best_state is None
+            else {k: v.detach().cpu().clone() for k, v in best_state.items()}
+        ),
+        "no_improve": int(no_improve),
+        "history": [dict(row) for row in history],
+        "train_sec_accum": float(train_sec_accum),
+        "rng_python": _serialize_python_rng_state(random.getstate()),
+        "rng_numpy": _serialize_numpy_rng_state(np.random.get_state()),
+        "rng_torch_cpu": torch.get_rng_state().detach().cpu().clone(),
+        "rng_torch_cuda": cuda_rng,
+        "rng_dl_gen": dl_gen.get_state().detach().cpu().clone(),
+        "rng_model": model._rng.get_state().detach().cpu().clone(),
+        "meta": dict(meta),
+    }
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp.pt")
+    try:
+        with tmp.open("wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def load_mansy_resume_state(path: Path) -> dict[str, Any]:
+    """Load epoch-level MANSY training resume state safely with `weights_only=True`."""
+    import torch
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing MANSY resume state: {path}")
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as err:
+        raise RuntimeError(f"Failed to load MANSY resume state {path}: {err}") from err
+    if not isinstance(state, dict) or state.get("schema_version") != MANSY_RESUME_SCHEMA_VERSION:
+        got = state.get("schema_version") if isinstance(state, dict) else type(state).__name__
+        raise RuntimeError(
+            f"Unsupported MANSY resume state schema in {path}: "
+            f"expected {MANSY_RESUME_SCHEMA_VERSION!r}, got {got!r}"
+        )
+    return state
+
+
+def _validate_mansy_resume_meta(
+    saved_meta: Mapping[str, Any],
+    expected_meta: Mapping[str, Any],
+    *,
+    path: Path,
+) -> None:
+    exact_keys = (
+        "model_name",
+        "dataset",
+        "m_history",
+        "horizon",
+        "d_model",
+        "nhead",
+        "num_encoder_layers",
+        "num_decoder_layers",
+        "dim_feedforward",
+        "num_head",
+        "max_epochs",
+        "patience",
+        "seed",
+    )
+    float_keys = (
+        "dropout",
+        "pe_dropout",
+        "repeat_prob",
+        "lr",
+        "weight_decay",
+        "eta_min",
+        "grad_clip",
+    )
+    for key in exact_keys:
+        if saved_meta.get(key) != expected_meta[key]:
+            raise RuntimeError(
+                f"Resume state metadata mismatch in {path} for {key!r}: "
+                f"saved={saved_meta.get(key)!r} != expected={expected_meta[key]!r}"
+            )
+    for key in float_keys:
+        saved_val = saved_meta.get(key)
+        if saved_val is None or abs(float(saved_val) - float(expected_meta[key])) > 1e-12:
+            raise RuntimeError(
+                f"Resume state metadata mismatch in {path} for {key!r}: "
+                f"saved={saved_val!r} != expected={expected_meta[key]!r}"
+            )
+    saved_bs = saved_meta.get("batch_size")
+    if saved_bs is not None and int(saved_bs) != int(expected_meta["batch_size"]):
+        log.warning(
+            "Resuming %s/%s from %s with different batch_size (%s -> %d)",
+            expected_meta["dataset"],
+            MANSY_METHOD_KEY,
+            path,
+            saved_bs,
+            int(expected_meta["batch_size"]),
+        )
+
+
 def save_mansy_checkpoint(
     path: Path,
     *,
@@ -746,8 +947,17 @@ def train_and_evaluate_mansy(
     latency_probe: bool = True,
     horizon: int = DEFAULT_PROTOCOL.HORIZON_STEPS,
     num_workers: int = 0,
+    resume_state_path: Path | None = None,
+    resume: bool = False,
+    save_every_epochs: int = 1,
 ) -> dict[str, Any]:
-    """Train `MansyMTIONet` with AdamW + CosineAnnealingLR and val-only early stopping."""
+    """Train `MansyMTIONet` with AdamW + CosineAnnealingLR and val-only early stopping.
+
+    When `resume_state_path` is provided, atomically saves epoch-level training state
+    every `save_every_epochs` epochs (plus on early stop / final epoch). When `resume=True`
+    and `resume_state_path` exists, restores model, optimizer, scheduler, GradScaler,
+    early-stopping/best-checkpoint state, and RNG states, continuing from `epoch + 1`.
+    """
     import torch
     from torch.utils.data import DataLoader
 
@@ -779,6 +989,9 @@ def train_and_evaluate_mansy(
     eff_grad_clip = float(grad_clip)
     if eff_grad_clip <= 0.0:
         raise ValueError(f"grad_clip must be > 0, got {eff_grad_clip}")
+    save_every = int(save_every_epochs)
+    if save_every < 1:
+        raise ValueError(f"save_every_epochs must be >= 1, got {save_every}")
 
     amp_active = bool(dev.type == "cuda") if use_amp is None else bool(use_amp and dev.type == "cuda")
     amp_dtype = torch.bfloat16 if (amp_active and torch.cuda.is_bf16_supported()) else torch.float16
@@ -819,6 +1032,30 @@ def train_and_evaluate_mansy(
     val_p_t = normalize_xyz(val_hist_xyz[:, -1, :])
     val_gt_u = normalize_xyz(np.asarray(val_gt_xyz, dtype=np.float64))
 
+    resume_meta: dict[str, Any] = {
+        "model_name": MANSY_METHOD_KEY,
+        "dataset": str(dataset_name),
+        "m_history": int(m_history),
+        "horizon": int(horizon),
+        "d_model": int(d_model),
+        "nhead": int(model.nhead),
+        "num_encoder_layers": int(model.num_encoder_layers),
+        "num_decoder_layers": int(model.num_decoder_layers),
+        "dim_feedforward": int(model.dim_feedforward),
+        "dropout": float(model.dropout),
+        "pe_dropout": float(model.pe_dropout),
+        "num_head": int(model.num_head),
+        "repeat_prob": float(repeat_prob),
+        "lr": float(lr),
+        "weight_decay": float(weight_decay),
+        "eta_min": float(eta_min),
+        "grad_clip": float(eff_grad_clip),
+        "batch_size": bs_int,
+        "max_epochs": epochs_max,
+        "patience": int(patience),
+        "seed": int(seed),
+    }
+
     best_val_mean_all = float("inf")
     best_val_5s = float("inf")
     best_val_1s = float("inf")
@@ -827,109 +1064,209 @@ def train_and_evaluate_mansy(
     best_state: dict[str, Any] | None = None
     no_improve = 0
     history: list[dict[str, float | int]] = []
+    start_epoch = 1
+    train_sec_accum = 0.0
 
-    t_train0 = time.perf_counter()
-    for epoch in range(1, epochs_max + 1):
-        model.train()
-        train_loss_sum = 0.0
-        n_train_items = 0
-
-        for hist_uv, cur_uv, fut_uv in train_loader:
-            hist_uv = hist_uv.to(dev, non_blocking=True)
-            cur_uv = cur_uv.to(dev, non_blocking=True)
-            fut_uv = fut_uv.to(dev, non_blocking=True)
-
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_active):
-                pred_multi, gt_multi = model.forward_train(hist_uv, cur_uv, fut_uv)
-                loss = mansy_uv_loss(pred_multi, gt_multi, num_head=model.num_head, in_channel=2)
-
-            if not torch.isfinite(loss):
-                raise FloatingPointError(
-                    f"Non-finite training loss at epoch {epoch} for {dataset_name}/{MANSY_METHOD_KEY}"
+    if resume_state_path is not None:
+        if resume and resume_state_path.is_file():
+            state = load_mansy_resume_state(resume_state_path)
+            _validate_mansy_resume_meta(state.get("meta", {}), resume_meta, path=resume_state_path)
+            completed_epoch = int(state["epoch"])
+            if completed_epoch < 1 or completed_epoch > epochs_max:
+                raise RuntimeError(
+                    f"Invalid resume epoch {completed_epoch} in {resume_state_path} (expected 1..{epochs_max})"
                 )
+            saved_history = [dict(row) for row in state["history"]]
+            if len(saved_history) != completed_epoch:
+                raise RuntimeError(
+                    f"Resume history length {len(saved_history)} != epoch {completed_epoch} in {resume_state_path}"
+                )
+            if state.get("best_state_dict") is None:
+                raise RuntimeError(f"Resume state missing best_state_dict in {resume_state_path}")
 
-            if scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), eff_grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), eff_grad_clip)
-                optimizer.step()
+            model.load_state_dict(state["model_state_dict"])
+            optimizer.load_state_dict(state["optimizer_state_dict"])
+            scheduler.load_state_dict(state["scheduler_state_dict"])
+            if scaler.is_enabled() and state.get("scaler_state_dict"):
+                scaler.load_state_dict(state["scaler_state_dict"])
 
-            bs = int(hist_uv.shape[0])
-            train_loss_sum += float(loss.item()) * bs
-            n_train_items += bs
+            best_val_mean_all = float(state["best_val_mean_all"])
+            best_val_5s = float(state["best_val_5s"])
+            best_val_1s = float(state["best_val_1s"])
+            best_val_loss = float(state["best_val_loss"])
+            best_epoch = int(state["best_epoch"])
+            best_state = {k: v.detach().cpu().clone() for k, v in state["best_state_dict"].items()}
+            no_improve = int(state["no_improve"])
+            history = saved_history
+            train_sec_accum = float(state.get("train_sec_accum", 0.0))
+            start_epoch = completed_epoch + 1
 
-        train_loss = train_loss_sum / float(max(1, n_train_items))
-        val_pred_u, val_loss, _ = _predict_mansy_arrays(
-            model, val_loader, dev, val_p_t, use_amp=amp_active
-        )
-        val_errs = orthodromic_distance_rad(val_pred_u, val_gt_u)
-        val_mean_all = float(np.mean(val_errs))
-        val_5s = float(np.mean(val_errs[:, 24]))
-        val_1s = float(np.mean(val_errs[:, 4]))
-        cur_lr = float(optimizer.param_groups[0]["lr"])
+            _restore_python_rng_state(state["rng_python"])
+            _restore_numpy_rng_state(state["rng_numpy"])
+            torch.set_rng_state(state["rng_torch_cpu"].to(device="cpu", dtype=torch.uint8))
+            saved_cuda_rng = state.get("rng_torch_cuda")
+            if dev.type == "cuda" and torch.cuda.is_available() and saved_cuda_rng:
+                if len(saved_cuda_rng) == torch.cuda.device_count():
+                    torch.cuda.set_rng_state_all(
+                        [s.to(device="cpu", dtype=torch.uint8) for s in saved_cuda_rng]
+                    )
+                else:
+                    dev_idx = 0 if dev.index is None else int(dev.index)
+                    if dev_idx < len(saved_cuda_rng):
+                        torch.cuda.set_rng_state(
+                            saved_cuda_rng[dev_idx].to(device="cpu", dtype=torch.uint8),
+                            device=dev,
+                        )
+            dl_gen.set_state(state["rng_dl_gen"].to(device="cpu", dtype=torch.uint8))
+            model._rng.set_state(state["rng_model"].to(device="cpu", dtype=torch.uint8))
 
-        history.append(
-            {
-                "epoch": epoch,
-                "train_loss": float(train_loss),
-                "val_loss": float(val_loss),
-                "val_ortho_mean_all": val_mean_all,
-                "val_ortho_5s": val_5s,
-                "val_ortho_1s": val_1s,
-                "lr": cur_lr,
-            }
-        )
-
-        if val_mean_all < best_val_mean_all - 1e-12:
-            best_val_mean_all = val_mean_all
-            best_val_5s = val_5s
-            best_val_1s = val_1s
-            best_val_loss = val_loss
-            best_epoch = epoch
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            no_improve = 0
-        else:
-            no_improve += 1
-
-        scheduler.step()
-
-        if epoch == 1 or epoch == best_epoch or epoch % 10 == 0:
             log.info(
-                "[%s/%s m=%d d=%d lr=%g ep %d/%d] train_loss=%.5f val_loss=%.5f val_mean_all=%.4f val_5s=%.4f best_ep=%d",
+                "Resuming %s/%s (m=%d d=%d lr=%g) from %s after epoch %d/%d "
+                "(best_ep=%d, best_val_mean_all=%.4f, no_improve=%d/%d)",
                 dataset_name,
                 MANSY_METHOD_KEY,
                 m_history,
                 d_model,
                 lr,
-                epoch,
+                resume_state_path,
+                completed_epoch,
                 epochs_max,
-                train_loss,
-                val_loss,
-                val_mean_all,
-                val_5s,
-                best_epoch,
-            )
-
-        if no_improve >= int(patience):
-            log.info(
-                "Early stopping %s/%s at epoch %d (patience=%d, best_epoch=%d, best_val_mean_all=%.4f)",
-                dataset_name,
-                MANSY_METHOD_KEY,
-                epoch,
-                patience,
                 best_epoch,
                 best_val_mean_all,
+                no_improve,
+                int(patience),
             )
-            break
+        elif not resume and resume_state_path.is_file():
+            resume_state_path.unlink()
+
+    t_train0 = time.perf_counter()
+    if no_improve < int(patience):
+        for epoch in range(start_epoch, epochs_max + 1):
+            model.train()
+            train_loss_sum = 0.0
+            n_train_items = 0
+
+            for hist_uv, cur_uv, fut_uv in train_loader:
+                hist_uv = hist_uv.to(dev, non_blocking=True)
+                cur_uv = cur_uv.to(dev, non_blocking=True)
+                fut_uv = fut_uv.to(dev, non_blocking=True)
+
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_active):
+                    pred_multi, gt_multi = model.forward_train(hist_uv, cur_uv, fut_uv)
+                    loss = mansy_uv_loss(pred_multi, gt_multi, num_head=model.num_head, in_channel=2)
+
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(
+                        f"Non-finite training loss at epoch {epoch} for {dataset_name}/{MANSY_METHOD_KEY}"
+                    )
+
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), eff_grad_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), eff_grad_clip)
+                    optimizer.step()
+
+                bs = int(hist_uv.shape[0])
+                train_loss_sum += float(loss.item()) * bs
+                n_train_items += bs
+
+            train_loss = train_loss_sum / float(max(1, n_train_items))
+            val_pred_u, val_loss, _ = _predict_mansy_arrays(
+                model, val_loader, dev, val_p_t, use_amp=amp_active
+            )
+            val_errs = orthodromic_distance_rad(val_pred_u, val_gt_u)
+            val_mean_all = float(np.mean(val_errs))
+            val_5s = float(np.mean(val_errs[:, 24]))
+            val_1s = float(np.mean(val_errs[:, 4]))
+            cur_lr = float(optimizer.param_groups[0]["lr"])
+
+            history.append(
+                {
+                    "epoch": epoch,
+                    "train_loss": float(train_loss),
+                    "val_loss": float(val_loss),
+                    "val_ortho_mean_all": val_mean_all,
+                    "val_ortho_5s": val_5s,
+                    "val_ortho_1s": val_1s,
+                    "lr": cur_lr,
+                }
+            )
+
+            if val_mean_all < best_val_mean_all - 1e-12:
+                best_val_mean_all = val_mean_all
+                best_val_5s = val_5s
+                best_val_1s = val_1s
+                best_val_loss = val_loss
+                best_epoch = epoch
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                no_improve = 0
+            else:
+                no_improve += 1
+
+            scheduler.step()
+
+            should_stop = no_improve >= int(patience)
+            if resume_state_path is not None and (
+                epoch % save_every == 0 or epoch == epochs_max or should_stop
+            ):
+                _sync_if_cuda(dev)
+                save_mansy_resume_state(
+                    resume_state_path,
+                    epoch=epoch,
+                    model=model,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    scaler=scaler,
+                    dl_gen=dl_gen,
+                    best_epoch=best_epoch,
+                    best_val_mean_all=best_val_mean_all,
+                    best_val_5s=best_val_5s,
+                    best_val_1s=best_val_1s,
+                    best_val_loss=best_val_loss,
+                    best_state=best_state,
+                    no_improve=no_improve,
+                    history=history,
+                    train_sec_accum=train_sec_accum + float(time.perf_counter() - t_train0),
+                    meta=resume_meta,
+                )
+
+            if epoch == start_epoch or epoch == best_epoch or epoch % 10 == 0:
+                log.info(
+                    "[%s/%s m=%d d=%d lr=%g ep %d/%d] train_loss=%.5f val_loss=%.5f val_mean_all=%.4f val_5s=%.4f best_ep=%d",
+                    dataset_name,
+                    MANSY_METHOD_KEY,
+                    m_history,
+                    d_model,
+                    lr,
+                    epoch,
+                    epochs_max,
+                    train_loss,
+                    val_loss,
+                    val_mean_all,
+                    val_5s,
+                    best_epoch,
+                )
+
+            if should_stop:
+                log.info(
+                    "Early stopping %s/%s at epoch %d (patience=%d, best_epoch=%d, best_val_mean_all=%.4f)",
+                    dataset_name,
+                    MANSY_METHOD_KEY,
+                    epoch,
+                    patience,
+                    best_epoch,
+                    best_val_mean_all,
+                )
+                break
 
     _sync_if_cuda(dev)
-    train_sec = float(time.perf_counter() - t_train0)
+    train_sec = train_sec_accum + float(time.perf_counter() - t_train0)
 
     assert best_state is not None
     model.load_state_dict(best_state)
