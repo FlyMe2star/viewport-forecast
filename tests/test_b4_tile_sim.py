@@ -414,3 +414,30 @@ def test_exp_b4_tile_sim_cli_val_sanity_skip_and_test_frozen(tmp_path: Path):
         text=True,
     )
     assert "Bootstrap vs nblend_ugate_chronos3" in sum_res.stdout
+
+
+def test_val_candidate_cell_paths_nblend_ugate():
+    res_root = Path("/tmp/dummy_results")
+    for ds in ("xu_pami18", "david_mmsys18", "fan_nossdav17"):
+        c3 = b4_ts._candidate_cell_paths(
+            res_root=res_root, ds=ds, sp="val", method="nblend_ugate_chronos3"
+        )
+        assert c3 == [
+            res_root
+            / "exp_b3_neighbor_blend"
+            / "val_cal_gt_b4_savepreds"
+            / "cells"
+            / f"{ds}__val__chronos3_base__gt_sal__nblend_ugate__main.npz"
+        ]
+        c2 = b4_ts._candidate_cell_paths(
+            res_root=res_root, ds=ds, sp="val", method="nblend_ugate_chronos2"
+        )
+        assert c2 == [
+            res_root
+            / "exp_b3_neighbor_blend"
+            / "val_cal_gt_b4_savepreds"
+            / "cells"
+            / f"{ds}__val__chronos2__gt_sal__nblend_ugate__main.npz"
+        ]
+    assert "nblend_ugate_chronos3" not in b4_ts.VAL_SANITY_METHODS
+    assert "nblend_ugate_chronos2" not in b4_ts.VAL_SANITY_METHODS

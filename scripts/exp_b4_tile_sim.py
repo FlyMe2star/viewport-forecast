@@ -117,6 +117,14 @@ def _candidate_cell_paths(
     cands: list[Path] = []
     if sp == "val":
         rel_map: dict[str, list[Path]] = {
+            "nblend_ugate_chronos3": [
+                Path("exp_b3_neighbor_blend/val_cal_gt_b4_savepreds/cells")
+                / f"{ds}__val__chronos3_base__gt_sal__nblend_ugate__main.npz",
+            ],
+            "nblend_ugate_chronos2": [
+                Path("exp_b3_neighbor_blend/val_cal_gt_b4_savepreds/cells")
+                / f"{ds}__val__chronos2__gt_sal__nblend_ugate__main.npz",
+            ],
             "chronos3_zeroshot": [
                 Path("exp1_zeroshot/val_grid/cells") / f"{ds}__val__chronos3_base__xyz_renorm__m15.npz",
                 Path("exp1_zeroshot/xu_val/cells") / f"{ds}__val__chronos3_base__xyz_renorm__m15.npz",
