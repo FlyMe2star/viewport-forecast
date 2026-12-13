@@ -43,8 +43,8 @@ MAIN = "ours_c3"
 
 METHODS: dict[str, Source] = {
     "static": Source("Static", "exp0_baselines/main/cells/{ds}__test__static.npz|exp0_baselines/xu_pami18/cells/{ds}__test__static.npz"),
-    "zs_c3": Source("Chronos-3 zero-shot", "exp1_zeroshot/test_frozen/cells/{ds}__test__chronos3_base__xyz_renorm__m15.npz|exp1_zeroshot/xu_test/cells/{ds}__test__chronos3_base__xyz_renorm__m15.npz"),
-    "crowd": Source("Crowd (CUB360-style)", "exp_b2_baselines/test_frozen/cells/{ds}__test__cub360_style__gt_sal.npz|exp_b2_baselines/test_frozen_xu/cells/{ds}__test__cub360_style__gt_sal.npz"),
+    "zs_c3": Source("Zero-shot TSFM", "exp1_zeroshot/test_frozen/cells/{ds}__test__chronos3_base__xyz_renorm__m15.npz|exp1_zeroshot/xu_test/cells/{ds}__test__chronos3_base__xyz_renorm__m15.npz"),
+    "crowd": Source("Crowd forecast", "exp_b2_baselines/test_frozen/cells/{ds}__test__cub360_style__gt_sal.npz|exp_b2_baselines/test_frozen_xu/cells/{ds}__test__cub360_style__gt_sal.npz"),
     "lstm": Source("Position LSTM", "exp_b2_baselines/test_frozen/cells/{ds}__test__pos_lstm__none.npz|exp_b2_baselines/test_frozen_xu/cells/{ds}__test__pos_lstm__none.npz"),
     "transformer": Source("Position Transformer", "exp_b2_baselines/test_frozen/cells/{ds}__test__pos_transformer__none.npz|exp_b2_baselines/test_frozen_xu/cells/{ds}__test__pos_transformer__none.npz"),
     "track": Source("TRACK", "exp_b2_baselines/test_frozen/cells/{ds}__test__track_pytorch__gt_sal.npz|exp_b2_baselines/test_frozen_xu/cells/{ds}__test__track_pytorch__gt_sal.npz"),
@@ -58,7 +58,7 @@ METHODS: dict[str, Source] = {
     "abl_pooled": Source("pooled calibration", B3 + "chronos3_base__gt_sal__nblend_ugate__ablate_pooled_scope.npz"),
     "abl_tsfm_only": Source("TSFM only (no crowd)", B3 + "chronos3_base__gt_sal__nblend_ugate__ablate_no_neighbor.npz"),
     "abl_crowd_only": Source("crowd only (no TSFM)", B3 + "chronos3_base__gt_sal__nblend_ugate__ablate_pure_neighbor.npz"),
-    "abl_static_motion": Source("static for TSFM", B3 + "static__gt_sal__nblend_ugate__main.npz"),
+    "abl_static_motion": Source("static motion", B3 + "static__gt_sal__nblend_ugate__main.npz"),
     "abl_hard_switch": Source("hard switch", "exp_b2_baselines/test_frozen/cells/{ds}__test__hselect_chronos3_base__gt_sal.npz|exp_b2_baselines/test_frozen_xu/cells/{ds}__test__hselect_chronos3_base__gt_sal.npz"),
 }
 
@@ -277,7 +277,8 @@ def main() -> None:
     write_main_table(stats, tile, out / "tables" / "tab_main.tex")
     write_ablation_table(stats, out / "tables" / "tab_ablation.tex")
     fig_gap_vs_horizon(stats, xo, out / "figs" / "fig_gap_horizon.pdf")
-    fig_timescales(ts, xo, out / "figs" / "fig_timescales.pdf")
+    fig_motivation(stats, ts, xo, out / "figs" / "fig_motivation.pdf")
+    write_pipeline_coords(ts, out / "tables" / "pipeline_wh.tex")
     content = content_stats(root)
     (out / "paper_content_stats.json").write_text(json.dumps(content, indent=1))
     latency = latency_stats(root)
@@ -326,6 +327,11 @@ def latency_stats(root: Path) -> dict:
         if r["dataset"] == HELDOUT and r["key"].endswith("__nblend_ugate__main") and r.get("s1_gpu_name"):
             out[r["base_model"]] = {k: r[k] for k in ("fusion_bs1_ms_p50", "fusion_bs1_ms_p95", "e2e_online_bs1_ms_p50",
                                                       "e2e_online_bs1_ms_p95", "meets_5hz_realtime", "s1_gpu_name")}
+    # The e2e figures above are TSFM call + blend/gate; the crowd forecast (CPU) is timed in its own run.
+    for line in (root / "exp_b2_baselines/test_frozen_xu/metrics.jsonl").read_text().splitlines():
+        r = json.loads(line)
+        if r["key"] == f"{HELDOUT}__test__cub360_style__gt_sal":
+            out["crowd"] = {k: r[k] for k in ("online_bs1_ms_p50", "online_bs1_ms_p95")}
     return out
 
 
@@ -389,6 +395,13 @@ def write_numbers(stats, xo, ts, tile, content, latency, path: Path) -> None:
     m["QoeOurs"] = f"{tX[MAIN]['qoe_score']:.2f}"
     m["QoeOracle"] = f"{tX['oracle']['qoe_score']:.2f}"
     m["QoeUniform"] = f"{tX['uniform']['qoe_score']:.2f}"
+    # viewport bitrate (visibility-weighted quality of the tiles actually watched) and stalls
+    preds = [k for k in MAIN_TABLE if k in tX]
+    assert max(preds, key=lambda k: tX[k]["vp_bitrate_mbps"]) == MAIN, "ours no longer has the highest viewport bitrate"
+    assert all(tX[k]["stall_ratio"] == 0.0 for k in [*preds, "oracle", "uniform"]), "stalls appeared; revise the text"
+    m["VpbrOurs"] = f"{tX[MAIN]['vp_bitrate_mbps']:.2f}"
+    m["VpbrMansy"] = f"{tX['mansy']['vp_bitrate_mbps']:.2f}"
+    m["VpbrOracle"] = f"{tX['oracle']['vp_bitrate_mbps']:.2f}"
     for name, key in (("Tf", "transformer"), ("Mansy", "mansy"), ("Crowd", "crowd"), ("Zs", "zs_c3"), ("TrackFair", "track_fair")):
         b = tX[key]["boot"]
         m["Qoe" + name + "Gap"] = f"{b['gap']:.2f}"
@@ -403,8 +416,12 @@ def write_numbers(stats, xo, ts, tile, content, latency, path: Path) -> None:
             m[f"Cov{name}{tag}"] = f"{c[k]['gap']:.3f}".replace("-", "$-$")
             m[f"Cov{name}{tag}Lo"] = f"{c[k]['ci'][0]:.3f}".replace("-", "$-$")
             m[f"Cov{name}{tag}Hi"] = f"{c[k]['ci'][1]:.3f}".replace("-", "$-$")
+        m[f"Cov{name}ErrNone"] = f"{c['mean']['none']:.3f}"      # zero-shot TSFM, no covariate
+        m[f"Cov{name}ErrFact"] = f"{c['mean']['factual']:.3f}"   # with the video's saliency covariate
+        m[f"Cov{name}FactWins"] = str(c["factual_minus_none"]["n_videos"] - c["factual_minus_none"]["n_pos"])
     # latency
     m["LatFusion"] = f"{latency['chronos3_base']['fusion_bs1_ms_p50']:.2f}"
+    m["LatCrowd"] = f"{latency['crowd']['online_bs1_ms_p50']:.2f}"
     m["LatCthree"] = f"{latency['chronos3_base']['e2e_online_bs1_ms_p50']:.0f}"
     m["LatCthreePnf"] = f"{latency['chronos3_base']['e2e_online_bs1_ms_p95']:.0f}"
     m["LatCtwo"] = f"{latency['chronos2']['e2e_online_bs1_ms_p50']:.0f}"
@@ -479,9 +496,11 @@ def _gap(x: float, ci, nd: int = 3, compact: bool = False) -> str:
     return f"{s(x)} [{s(ci[0])}{sep}{s(ci[1])}]"
 
 
-def _bold_best(vals: dict[str, float], lower: bool) -> set[str]:
-    best = min(vals.values()) if lower else max(vals.values())
-    return {k for k, v in vals.items() if v == best}
+def _bold_best(vals: dict[str, float], lower: bool, nd: int = 3) -> set[str]:
+    """Rows whose displayed (rounded) value is the best; ties are all bold."""
+    shown = {k: round(v, nd) for k, v in vals.items()}
+    best = min(shown.values()) if lower else max(shown.values())
+    return {k for k, v in shown.items() if v == best}
 
 
 TRAINED = {"static": "no", "zs_c3": "no", "crowd": "no", "lstm": "yes", "transformer": "yes",
@@ -502,7 +521,7 @@ def write_main_table(stats: dict, tile: dict, path: Path) -> None:
         "f_all": ({m: F[m]["mean_all"] for m in rows}, True),
         "f_qoe": ({m: tF[m]["qoe_score"] for m in rows if m in tF}, False),
     }
-    best = {c: _bold_best(v, lower) for c, (v, lower) in cols.items()}
+    best = {c: _bold_best(v, lower, 2 if c.endswith("qoe") else 3) for c, (v, lower) in cols.items()}
 
     def cell(c: str, m: str, nd: int) -> str:
         v = cols[c][0].get(m)
@@ -550,22 +569,29 @@ def write_main_table(stats: dict, tile: dict, path: Path) -> None:
 def write_ablation_table(stats: dict, path: Path) -> None:
     X, D, F = (stats["datasets"][d]["methods"] for d in DATASETS)
     nX = stats["datasets"][HELDOUT]["n_videos"]
+    rows = [MAIN, *ABLATIONS]
+    best = {k: _bold_best({m: T[m]["mean_all"] for m in rows}, True) for k, T in (("x", X), ("d", D), ("f", F))}
+
+    def e(k: str, T: dict, m: str) -> str:
+        s = _f(T[m]["mean_all"])
+        return f"\\textbf{{{s}}}" if m in best[k] else s
+
     lines = [
         "% Generated by scripts/make_paper_assets.py from stored test predictions; do not edit.",
         "% Err: orthodromic distance (rad), mean over 25 horizons, video macro. Gap: video-clustered bootstrap",
-        "% (B=4000, seed 42) on PVS-HM, positive = full method better.",
+        "% (B=4000, seed 42) on PVS-HM, positive = full method better. Bold: lowest displayed error per column.",
         "\\begin{tabular}{@{}lccccc@{}}",
         "\\toprule",
         " & \\multicolumn{3}{c}{PVS-HM (held out)} & David & Fan \\\\",
         "\\cmidrule(lr){2-4}",
         "Variant & Err$\\downarrow$ & Gap [95\\% CI] & Wins & Err$\\downarrow$ & Err$\\downarrow$ \\\\",
         "\\midrule",
-        f"Full method & {_f(X[MAIN]['mean_all'])} & -- & -- & {_f(D[MAIN]['mean_all'])} & {_f(F[MAIN]['mean_all'])} \\\\",
+        f"Full method & {e('x', X, MAIN)} & -- & -- & {e('d', D, MAIN)} & {e('f', F, MAIN)} \\\\",
         "\\midrule",
     ]
     for m in ABLATIONS:
-        lines.append(f"{METHODS[m].label} & {_f(X[m]['mean_all'])} & {_gap(X[m]['delta_vs_main'], X[m]['delta_ci'], compact=True)}"
-                     f" & {X[m]['main_wins_videos']}/{nX} & {_f(D[m]['mean_all'])} & {_f(F[m]['mean_all'])} \\\\")
+        lines.append(f"{METHODS[m].label} & {e('x', X, m)} & {_gap(X[m]['delta_vs_main'], X[m]['delta_ci'], compact=True)}"
+                     f" & {X[m]['main_wins_videos']}/{nX} & {e('d', D, m)} & {e('f', F, m)} \\\\")
     lines += ["\\bottomrule", "\\end{tabular}", ""]
     path.write_text("\n".join(lines))
 
@@ -582,8 +608,10 @@ def _plt():
     return plt, pu
 
 
-DS_COLOR_IDX = {"xu_pami18": 0, "david_mmsys18": 1, "fan_nossdav17": 2}
-DS_MARKER = {"xu_pami18": "o", "david_mmsys18": "s", "fan_nossdav17": "^"}
+def _ds_style(pu, ds: str) -> tuple[str, str]:
+    """Dataset colours stay clear of the method colours (blue TSFM, orange crowd, red ours)."""
+    return {"xu_pami18": (pu.INK, "o"), "david_mmsys18": (pu.CYCLE[2], "s"),
+            "fan_nossdav17": (pu.CYCLE[3], "^")}[ds]
 
 
 def fig_gap_vs_horizon(stats: dict, xo: dict, path: Path) -> None:
@@ -591,7 +619,7 @@ def fig_gap_vs_horizon(stats: dict, xo: dict, path: Path) -> None:
     plt, pu = _plt()
     X = stats["datasets"][HELDOUT]["methods"]
     hz = np.asarray(stats["datasets"][HELDOUT]["horizons_sec"])
-    fig, ax = plt.subplots(figsize=pu.figsize("ieee", aspect=0.62))
+    fig, ax = plt.subplots(figsize=pu.figsize("ieee", aspect=0.47))
     spec = [("zs_c3", pu.CYCLE[0], "-", "o", True), ("crowd", pu.CYCLE[1], "-", "s", True),
             ("transformer", pu.CYCLE[2], "--", None, False), ("mansy", pu.CYCLE[3], "-.", None, False),
             ("track_fair", pu.GRAYS[0], ":", None, False)]
@@ -602,62 +630,89 @@ def fig_gap_vs_horizon(stats: dict, xo: dict, path: Path) -> None:
             ax.fill_between(hz, r["delta_curve_lo"], r["delta_curve_hi"], color=col, alpha=0.18, lw=0)
         ax.plot(hz, y, color=col, ls=ls, marker=mk, ms=2.5, markevery=2, lw=1.2, label=METHODS[m].label)
     ax.axhline(0, color=pu.OURS, lw=1.4, label="Ours (Chronos-3)")
-    xc = xo[HELDOUT]["pooled"]
-    ax.axvline(xc, color=pu.MUTED, lw=0.7, ls=(0, (2, 2)))
-    ax.text(xc - 0.08, 0.066, f"crowd overtakes\nTSFM at {xc:.1f} s", fontsize=6.5, color=pu.MUTED, va="top", ha="right")
     ax.set_xlim(0, 5.05)
     ax.set_xlabel("Prediction horizon (s)")
-    ax.set_ylabel("Error gap to ours (rad)")
+    ax.set_ylabel("Error minus ours (rad)")
     ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3, frameon=False, handlelength=2.2,
               columnspacing=1.0, fontsize=6.5)
     pu.savefig(fig, path)
     plt.close(fig)
 
 
-def fig_timescales(ts: dict, xo: dict, path: Path) -> None:
-    """(a) head-velocity memory, (b) calibrated TSFM weight, (c) per-video crossover."""
+def fig_motivation(stats: dict, ts: dict, xo: dict, path: Path) -> None:
+    """(a) motion-only, crowd-only and fused error on PVS-HM; (b) per-video crossover;
+    (c) head-velocity memory; (d) calibrated base weight of the TSFM."""
     plt, pu = _plt()
-    fig, axes = plt.subplots(1, 3, figsize=pu.figsize("ieee-full", aspect=0.25))
-    a, b, c = axes
-    for ds in DATASETS:
-        col, mk, t = pu.CYCLE[DS_COLOR_IDX[ds]], DS_MARKER[ds], ts[ds]
-        lag = np.asarray(t["acf_lag_sec"])
-        keep = lag <= 2.0
-        a.plot(lag[keep], np.asarray(t["acf"])[keep], color=col, marker=mk, ms=2.5, lw=1.1, label=DS_LABEL[ds])
-        b.plot(t["w_horizons_sec"], t["w_motion"], color=col, marker=mk, ms=2.5, lw=1.1, label=DS_LABEL[ds])
-    a.axhline(1 / np.e, color=pu.MUTED, lw=0.7, ls=(0, (2, 2)))
-    a.text(2.0, 1 / np.e + 0.03, "1/e", fontsize=6.5, color=pu.MUTED, ha="right")
-    a.set_xlabel("Lag (s)")
-    a.set_ylabel("Head-velocity autocorr.")
-    a.set_title("(a) Motion memory", loc="left")
-    a.legend(frameon=False, loc="upper right")
-    b.axhline(0.5, color=pu.MUTED, lw=0.7, ls=(0, (2, 2)))
-    b.set_xlabel("Prediction horizon (s)")
-    b.set_ylabel("TSFM weight $w_h$")
-    b.set_title("(b) Calibrated weight (val.)", loc="left")
-    b.set_ylim(-0.03, 1.03)
-    # (c) per-video crossover on test
-    never_x = 5.6
+    fig, axes = plt.subplots(1, 4, figsize=pu.figsize("ieee-full", aspect=0.22),
+                             gridspec_kw={"width_ratios": [1.12, 1.0, 0.92, 0.92]})
+    a, b, c, d = axes
+    # (a) PVS-HM test error by horizon
+    X = stats["datasets"][HELDOUT]["methods"]
+    hz = np.asarray(stats["datasets"][HELDOUT]["horizons_sec"])
+    for m, col, lw, lab in (("zs_c3", pu.CYCLE[0], 1.1, "Motion only"),
+                            ("crowd", pu.CYCLE[1], 1.1, "Crowd only"),
+                            (MAIN, pu.OURS, 1.6, "Fused (ours)")):
+        a.plot(hz, X[m]["curve"], color=col, lw=lw, label=lab, zorder=3 if m == MAIN else 2)
+    xc = xo[HELDOUT]["pooled"]
+    a.axvline(xc, color=pu.MUTED, lw=0.7, ls=(0, (2, 2)))
+    a.text(xc + 0.1, 0.05, f"motion and crowd\ncross at {xc:.1f} s", fontsize=6.2, color=pu.MUTED, va="bottom")
+    a.set_xlim(0, 5.05)
+    a.set_ylim(0, None)
+    a.set_xlabel("Prediction horizon (s)")
+    a.set_ylabel("Error (rad)")
+    a.set_title("(a) Error on PVS-HM", loc="left")
+    a.legend(frameon=False, loc="upper left", fontsize=6.2, handlelength=1.6)
+    # (b) per-video crossover on the test videos of each dataset
+    never_x = 6.2
     rng = np.random.default_rng(0)
     for row, ds in enumerate(DATASETS):
-        col, mk = pu.CYCLE[DS_COLOR_IDX[ds]], DS_MARKER[ds]
+        col, mk = _ds_style(pu, ds)
         vals = list(xo[ds]["per_video"].values())
         xs = np.array([never_x if v is None else v for v in vals])
         ys = row + rng.uniform(-0.18, 0.18, size=len(xs))
         never = np.array([v is None for v in vals])
-        c.scatter(xs[~never], ys[~never], s=9, color=col, marker=mk, lw=0, zorder=3)
-        c.scatter(xs[never], ys[never], s=9, facecolors="none", edgecolors=col, marker=mk, lw=0.7, zorder=3)
-        c.plot([xo[ds]["pooled"]] * 2, [row - 0.32, row + 0.32], color=pu.INK, lw=1.2, zorder=4)
-    c.set_yticks(range(len(DATASETS)), [DS_LABEL[d] for d in DATASETS])
-    c.set_ylim(len(DATASETS) - 0.5, -0.5)
-    c.set_xticks([0, 1, 2, 3, 4, 5, never_x], ["0", "1", "2", "3", "4", "5", "none"])
-    c.set_xlim(0, never_x + 0.35)
-    c.grid(axis="x")
-    c.grid(axis="y", visible=False)
-    c.set_xlabel("Horizon where crowd overtakes TSFM (s)")
-    c.set_title("(c) Crossover per test video", loc="left")
+        b.scatter(xs[~never], ys[~never], s=9, color=col, marker=mk, lw=0, zorder=3)
+        b.scatter(xs[never], ys[never], s=9, facecolors="none", edgecolors=col, marker=mk, lw=0.7, zorder=3)
+        b.plot([xo[ds]["pooled"]] * 2, [row - 0.32, row + 0.32], color=pu.OURS, lw=1.2, zorder=4)
+    b.set_yticks(range(len(DATASETS)), [DS_LABEL[ds] for ds in DATASETS])
+    b.set_ylim(len(DATASETS) - 0.5, -0.5)
+    b.set_xticks([0, 1, 2, 3, 4, 5, never_x], ["0", "1", "2", "3", "4", "5", "none"])
+    b.set_xlim(0, never_x + 0.5)
+    b.grid(axis="x")
+    b.grid(axis="y", visible=False)
+    b.set_xlabel("Horizon where crowd wins (s)")
+    b.set_title("(b) Crossover per video", loc="left")
+    # (c) head-velocity autocorrelation and (d) base weight
+    for ds in DATASETS:
+        col, mk = _ds_style(pu, ds)
+        t = ts[ds]
+        lag = np.asarray(t["acf_lag_sec"])
+        keep = lag <= 2.0
+        c.plot(lag[keep], np.asarray(t["acf"])[keep], color=col, marker=mk, ms=2.3, lw=1.0, label=DS_LABEL[ds])
+        d.plot(t["w_horizons_sec"], t["w_motion"], color=col, marker=mk, ms=2.3, lw=1.0, label=DS_LABEL[ds])
+    c.axhline(1 / np.e, color=pu.MUTED, lw=0.7, ls=(0, (2, 2)))
+    c.text(2.0, 1 / np.e + 0.03, "1/e", fontsize=6.2, color=pu.MUTED, ha="right")
+    c.set_xlabel("Lag (s)")
+    c.set_ylabel("Velocity autocorrelation")
+    c.set_title("(c) Motion memory", loc="left")
+    c.legend(frameon=False, loc="upper right", fontsize=6.2, handlelength=1.4)
+    d.axhline(0.5, color=pu.MUTED, lw=0.7, ls=(0, (2, 2)))
+    d.set_xlabel("Prediction horizon (s)")
+    d.set_ylabel("TSFM base weight $w_h$")
+    d.set_title("(d) Calibrated weight", loc="left")
+    d.set_ylim(-0.03, 1.03)
     pu.savefig(fig, path)
     plt.close(fig)
+
+
+def write_pipeline_coords(ts: dict, path: Path) -> None:
+    """Base-weight curve of the held-out dataset, drawn inside the TikZ pipeline figure."""
+    w = ts[HELDOUT]["w_motion"]
+    hz = ts[HELDOUT]["w_horizons_sec"]
+    pts = " ".join(f"({h:.1f},{v:.2f})" for h, v in zip(hz, w))
+    path.write_text("% Generated by scripts/make_paper_assets.py from exp_b3_neighbor_blend/val_cal_gt/frozen_spec.json\n"
+                    "% (Chronos-3, PVS-HM): calibrated base weight w_h of the TSFM per horizon (s).\n"
+                    f"\\newcommand{{\\WhCoords}}{{{pts}}}\n")
 
 
 if __name__ == "__main__":

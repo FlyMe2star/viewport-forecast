@@ -43,8 +43,8 @@ TEMPLATES = {
     "aistats": 3.25,        # AISTATS \columnwidth
     "aistats-col": 3.25,    # alias
     "aistats-full": 6.75,   # AISTATS \textwidth (figure*)
-    "ieee": 3.5,            # IEEE conference (IEEEtran) \columnwidth, 21pc
-    "ieee-full": 7.16,      # IEEE conference \textwidth (figure*), 43pc
+    "ieee": 3.49,           # IEEE SPS ieeeconf.cls v1.1 \columnwidth (ICME 2027)
+    "ieee-full": 7.14,      # IEEE SPS ieeeconf.cls v1.1 \textwidth (figure*)
 }
 MIN_FONT_PT = 6.0
 
@@ -80,7 +80,7 @@ def figsize(template: str = "lncs", frac: float = 1.0, aspect: float = 0.6) -> t
     """(width, height) in inches.
 
     template: "lncs" (4.8in), "aistats" (column, 3.25in), "aistats-full" (6.75in),
-              "ieee" (column, 3.5in), "ieee-full" (7.16in).
+              "ieee" (column, 3.49in), "ieee-full" (7.14in); ieeeconf.cls v1.1.
     frac:     fraction of that width (e.g. 0.48 for two side-by-side figures).
     aspect:   height / width.
     """
